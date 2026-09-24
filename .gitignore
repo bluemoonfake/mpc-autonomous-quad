@@ -1,0 +1,23 @@
+# ROS 2 / colcon build outputs
+/build/
+/install/
+/log/
+
+# CMake generated files
+/CMakeFiles/
+/CMakeCache.txt
+/cmake-build-*/
+/Testing/
+/compile_commands.json
+
+# Compiled artifacts
+*.o
+*.a
+*.so
+*.pyc
+__pycache__/
+
+# Local editor and OS files
+.DS_Store
+*.swp
+*.swo

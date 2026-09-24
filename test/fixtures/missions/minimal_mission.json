@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "mission": {
+    "defaults": {
+      "horizontalVelocity": 3.0,
+      "verticalVelocity": 1.0,
+      "maxHeadingRate": 45.0,
+      "tpmc": {"maximumAcceleration": 2.0, "maximumJerk": 4.0}
+    },
+    "items": [
+      {"id": "takeoff", "type": "takeoff", "z": 5.0},
+      {
+        "id": "waypoint",
+        "type": "navigation",
+        "navigationType": "waypoint",
+        "frame": "local",
+        "x": 5.0,
+        "y": -2.0,
+        "z": 5.0
+      },
+      {"id": "land", "type": "land"}
+    ]
+  }
+}
