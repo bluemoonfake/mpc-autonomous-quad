@@ -119,35 +119,36 @@ The physical state and command are:
 x=[p^T,v^T,a^T]^T\in R^9,\qquad u=[u_x,u_y,u_z]^T\in R^3
 ```
 
-Per axis, the acceleration-response model is:
+Per axis, the controller uses a triple integrator:
 
 ```math
-\dot p=v,\qquad \dot v=a,\qquad \dot a=(u-a)/\tau
+\dot p=v,\qquad \dot v=a,\qquad \dot a=u
 ```
 
-The discrete implementation uses the next acceleration state for the position
-and velocity update. The configured time constants are `[0.25, 0.25, 0.08] s`.
-The command `u` is an acceleration request in `m/s²`; it is not jerk.
+The input `u` is jerk in `m/s³`. The model contains no actuator time constant.
+The ROS adapter publishes the first predicted acceleration as the downstream
+specific-force command.
 
 The HPIPM problem augments the 9-state physical model with the previous input,
 so each OCP state has dimension 12. The current structure has 31 state nodes,
-30 control stages and 22 general constraint rows per active stage. It keeps
+30 jerk stages and 31 general constraint rows per active stage. It keeps
 the OCP state in the problem instead of forming a separate condensed dense
 matrix.
 The cost contains:
 
 - stage and terminal tracking weights for position, velocity and acceleration;
-- `R` control effort weights;
-- control-rate weights on `u[k] - u[k-1]`, which smooth the commanded tilt;
+- `R` jerk effort weights;
+- jerk-rate weights on `u[k] - u[k-1]`;
 - terminal weights on the last prediction node.
 
 ### Active limits
 
-- Six-sided XY polygon for command and velocity geometry.
-- Hard XY/Z command limits and hard command-rate limits over all 30 stages.
+- Six-sided XY polygons for jerk, velocity and acceleration geometry.
+- Hard XY/Z jerk, jerk-rate and predicted-acceleration limits over all 30 stages.
 - Hard total-tilt and collective-specific-force envelope.
-- Mission acceleration and jerk values can tighten the planner/reference and
-  the MPC command envelope; they do not widen the configured safety limits.
+- Mission and planner limits bound generated trajectory curves. The MPC solver
+  uses the fixed hard bounds in `config/mpc.yaml`; per-reference limits are not
+  currently forwarded into the QP.
 - The current HPIPM path does not allocate velocity or acceleration slack
   variables; the command envelope is hard and has no runtime slack-weight
   compatibility parameters.
@@ -155,7 +156,7 @@ The cost contains:
 The first valid command is mapped as:
 
 ```math
-a_{des}=u_0^*,\qquad f_{des}=a_{des}+[0,0,g]^T
+a_{des}=a_1^*,\qquad f_{des}=a_{des}+[0,0,g]^T
 ```
 
 `geometry_mapper.hpp` constructs the attitude from the desired force and yaw.
@@ -171,71 +172,50 @@ mapping. All equations are derived directly from the checked-in source code.
 
 ### 3.1 Continuous-time plant model
 
-The translational dynamics of the multirotor are modelled as a third-order
-acceleration-response system **per axis** $i \in \{x, y, z\}$. The actuator
-lag between the commanded acceleration $u_i$ and the achieved acceleration
-$a_i$ is captured by a first-order time constant $\tau_i$:
+The translational dynamics are a third-order integrator **per axis**
+$i \in \{x, y, z\}$:
 
 ```math
-\dot{p}_i = v_i, \qquad \dot{v}_i = a_i, \qquad \dot{a}_i = \frac{u_i - a_i}{\tau_i}
+\dot{p}_i = v_i, \qquad \dot{v}_i = a_i, \qquad \dot{a}_i = u_i
 ```
 
 Stacking all three axes into vectors gives the 9-dimensional physical state
 $x = [p^T,\; v^T,\; a^T]^T \in \mathbb{R}^9$ and the 3-dimensional control
-input $u = [u_x,\; u_y,\; u_z]^T \in \mathbb{R}^3$. The control input $u$
-has units of $\text{m/s}^2$ and represents a **commanded acceleration**, not
-jerk.
+input $u = [u_x,\; u_y,\; u_z]^T \in \mathbb{R}^3$. The control input has
+units of $\text{m/s}^3$ and represents jerk.
 
-> **Source:** [`domain/control/mpc.hpp`](include/mpc_controller/domain/control/mpc.hpp) —
-> `MeasuredState`, `Config`; [`hpipm.cpp`](src/adapters/solver/hpipm.cpp) —
-> `transitionMatrix()`, `inputMatrix()`.
-
-The configured time constants are $[\tau_x, \tau_y, \tau_z] = [0.25, 0.25, 0.08]\;\text{s}$.
-A smaller $\tau_z$ reflects the faster vertical response of thrust compared to
-the horizontal response through tilt.
+> **Source:** [`linear_model.hpp`](include/model/linear_model.hpp) and
+> [`linear_model.cpp`](src/model/linear_model.cpp).
 
 ### 3.2 Discrete-time state-space (ZOH discretization)
 
-Given a sampling period $\Delta t$, the exact zero-order hold (ZOH)
-discretization defines, per axis $i$:
-
-```math
-\alpha_i = e^{-\Delta t / \tau_i}
-```
-
-When $\tau_i = 0$ (no lag), $\alpha_i = 0$ and the command passes through
-instantly: $a_{i,k+1} = u_{i,k}$.
-
-The discrete-time physical dynamics are $x_{k+1} = A_d\, x_k + B_d\, u_k$
+For a sampling period $\Delta t$, exact ZOH discretization gives
+$x_{k+1} = A_d\,x_k + B_d\,u_k$
 where $A_d \in \mathbb{R}^{9 \times 9}$ and $B_d \in \mathbb{R}^{9 \times 3}$:
 
 ```math
 A_d =
 \begin{bmatrix}
-I_3 & \Delta t \cdot I_3 & \tfrac{1}{2}\Delta t^2 \cdot \text{diag}(\alpha) \\
-0 & I_3 & \Delta t \cdot \text{diag}(\alpha) \\
-0 & 0 & \text{diag}(\alpha)
+I_3 & \Delta t I_3 & \tfrac{1}{2}\Delta t^2 I_3 \\
+0 & I_3 & \Delta t I_3 \\
+0 & 0 & I_3
 \end{bmatrix}
 ```
 
 ```math
 B_d =
 \begin{bmatrix}
-\tfrac{1}{2}\Delta t^2 \cdot \text{diag}(1-\alpha) \\
-\Delta t \cdot \text{diag}(1-\alpha) \\
-\text{diag}(1-\alpha)
+\tfrac{1}{6}\Delta t^3 I_3 \\
+\tfrac{1}{2}\Delta t^2 I_3 \\
+\Delta t I_3
 \end{bmatrix}
 ```
 
-where $\alpha = [\alpha_x, \alpha_y, \alpha_z]^T$ and
-$\text{diag}(\cdot)$ constructs a diagonal matrix.
-
-> **Source:** [`hpipm.cpp:L110‑L135`](src/adapters/solver/hpipm.cpp) —
-> `transitionMatrix()`, `inputMatrix()`.
+> **Source:** [`linear_model.cpp`](src/model/linear_model.cpp).
 
 ### 3.3 Augmented state (12 dimensions)
 
-To penalize and constrain the **control rate** $\Delta u_k = u_k - u_{k-1}$
+To penalize and constrain the **jerk rate** $\Delta u_k = u_k - u_{k-1}$
 within the QP, the previous control input $u_{k-1} \in \mathbb{R}^3$ is
 appended to the physical state, forming the augmented OCP state
 $\tilde{x}_k \in \mathbb{R}^{12}$:
@@ -271,7 +251,7 @@ The bottom-right zero block in $\tilde{A}$ and the $I_3$ in $\tilde{B}$ ensure
 that after each step, the "previous input" slot is overwritten with the current
 control: $u_{\text{prev},k+1} = u_k$.
 
-> **Source:** [`hpipm.cpp:L358‑L377`](src/adapters/solver/hpipm.cpp) — `buildDynamics()`.
+> **Source:** [`hpipm_solver.cpp`](src/mpc/hpipm_solver.cpp) — `buildDynamics()`.
 
 ### 3.4 OCP-QP cost function
 
@@ -339,8 +319,7 @@ where:
   Reference tracking uses the linear term only because the constant
   $\|x_{\text{ref}}\|^2$ does not affect the optimal $u^*$.
 
-> **Source:** [`hpipm.cpp:L380‑L421`](src/adapters/solver/hpipm.cpp) — `buildCost()`;
-> [`hpipm.cpp:L268‑L288`](src/adapters/solver/hpipm.cpp) — reference update in `update()`.
+> **Source:** [`hpipm_solver.cpp`](src/mpc/hpipm_solver.cpp) — `buildCost()` and reference update.
 
 ### 3.5 Hexagonal polygon constraints on XY command and velocity
 
@@ -396,12 +375,12 @@ flowchart LR
     Hex -->|"15% diagonal amplification"| Solution["Near-isotropic agility"]
 ```
 
-> **Source:** [`hpipm.cpp:L423‑L493`](src/adapters/solver/hpipm.cpp) — `buildConstraints()`;
-> [`solver.hpp:L20`](include/mpc_controller/ports/solver.hpp) — `kPolygonSides = 6`.
+> **Source:** [`hpipm_solver.cpp`](src/mpc/hpipm_solver.cpp) — `buildConstraints()`;
+> [`hpipm_solver.hpp`](include/mpc/hpipm_solver.hpp) — `kPolygonSides = 6`.
 
-### 3.6 Control-rate constraints (jerk limiting)
+### 3.6 Jerk-rate constraints
 
-To prevent abrupt tilt changes that cause oscillation, the **control rate**
+To prevent abrupt changes in jerk, the **jerk rate**
 $\Delta u_k = u_k - u_{k-1}$ is hard-constrained at every stage. Using the
 augmented state (where $u_{k-1}$ is stored in $\tilde{x}_k[9{:}11]$):
 
@@ -426,11 +405,11 @@ In the general constraint form $C_k \tilde{x}_k + D_k u_k$, the rate rows have:
 |u_{k,z} - u_{k-1,z}| \leq \dot{u}_{\max,z} \cdot \Delta t
 ```
 
-The configured limits are $\dot{u}_{\max,xy} = 8\;\text{m/s}^3$ and
-$\dot{u}_{\max,z} = 4\;\text{m/s}^3$.
+The configured limits are $\dot{u}_{\max,xy} = 8\;\text{m/s}^4$ and
+$\dot{u}_{\max,z} = 4\;\text{m/s}^4$.
 
-> **Source:** [`hpipm.cpp:L446‑L459`](src/adapters/solver/hpipm.cpp) — rate rows in
-> `buildConstraints()`; [`hpipm.cpp:L248‑L253`](src/adapters/solver/hpipm.cpp) — rate
+> **Source:** [`hpipm_solver.cpp`](src/mpc/hpipm_solver.cpp) — rate rows in
+> `buildConstraints()` and rate
 > bounds in `update()`.
 
 ### 3.7 Tilt and thrust envelope constraints
@@ -442,31 +421,32 @@ vector, preventing the attitude controller from receiving infeasible commands.
 
 The tilt angle of the multirotor is the angle between the body-Z axis
 (thrust direction) and the world vertical. For a desired specific force
-$\mathbf{f} = [u_x,\; u_y,\; u_z + g]^T$:
+$\mathbf{f} = [a_{k+1,x},\; a_{k+1,y},\; a_{k+1,z} + g]^T$:
 
 ```math
-\phi = \arctan\!\left(\frac{\sqrt{u_x^2 + u_y^2}}{u_z + g}\right) \leq \phi_{\max}
+\phi = \arctan\!\left(\frac{\sqrt{a_{k+1,x}^2 + a_{k+1,y}^2}}{a_{k+1,z} + g}\right) \leq \phi_{\max}
 ```
 
 This nonlinear constraint is linearized into 6 half-planes (one per polygon
 side). For each normal direction $j = 0, \ldots, 5$:
 
 ```math
-n_{j,x}\, u_x + n_{j,y}\, u_y \leq \tan(\phi_{\max}) \cdot \cos\!\left(\frac{\pi}{6}\right) \cdot g
+n_{j,x}\, a_{k+1,x} + n_{j,y}\, a_{k+1,y}
+\leq \tan(\phi_{\max}) \cdot \cos\!\left(\frac{\pi}{6}\right)
+\cdot (a_{k+1,z}+g)
 ```
 
-Note: in the constraint matrix, the tilt rows only appear in $D_k$ (input
-matrix), not $C_k$, because the tilt depends solely on the command $u_k$.
-The configured maximum tilt is $\phi_{\max} = 35°$.
+Because $a_{k+1}=A_a x_k+B_a u_k$, the tilt rows contain terms in both
+$C_k$ and $D_k$. The configured maximum tilt is $\phi_{\max} = 45°$.
 
 #### Collective specific force (vertical thrust) constraint
 
-The vertical component of the command is bounded to keep the collective
+The predicted vertical acceleration is bounded to keep the collective
 specific force within the motor capability:
 
 ```math
-\max\!\left(-u_{\max,z},\;\; f_{\min} - g\right) \;\leq\; u_z \;\leq\;
-\min\!\left(u_{\max,z},\;\; \sqrt{f_{\max}^2 - u_{\max,xy}^2} - g\right)
+f_{\min} - g \;\leq\; a_{k+1,z} \;\leq\;
+\sqrt{f_{\max}^2 - a_{\max,xy}^2} - g
 ```
 
 where:
@@ -474,8 +454,7 @@ where:
 - $f_{\max} = 16.0\;\text{m/s}^2$ (maximum collective, motor saturation)
 - $g = 9.80665\;\text{m/s}^2$
 
-> **Source:** [`hpipm.cpp:L474‑L489`](src/adapters/solver/hpipm.cpp) — tilt rows;
-> [`hpipm.cpp:L263‑L266`](src/adapters/solver/hpipm.cpp) — thrust bounds.
+> **Source:** [`hpipm_solver.cpp`](src/mpc/hpipm_solver.cpp) — tilt rows and thrust bounds.
 
 ### 3.8 Complete OCP-QP summary
 
@@ -499,14 +478,17 @@ subject to:
 |---|---|---|
 | Dynamics | $\tilde{x}_{k+1} = \tilde{A}_k \tilde{x}_k + \tilde{B}_k u_k$ | 12 equalities |
 | Initial state | $\tilde{x}_0 = [\text{measured};\; u_{\text{prev}}]$ | 12 equalities |
-| XY command polygon | $\mathbf{n}_j^T u_{xy} \leq r_{cmd}$ | 3 double-sided |
-| XY rate polygon | $\mathbf{n}_j^T (u_{xy} - u_{prev,xy}) \leq r_{rate}$ | 3 double-sided |
-| Z rate box | $\|u_z - u_{prev,z}\| \leq r_{rate,z}$ | 1 double-sided |
+| XY jerk polygon | $\mathbf{n}_j^T u_{xy} \leq r_{jerk}$ | 3 double-sided |
+| XY jerk-rate polygon | $\mathbf{n}_j^T (u_{xy} - u_{prev,xy}) \leq r_{rate}$ | 3 double-sided |
+| Z jerk-rate box | $\|u_z - u_{prev,z}\| \leq r_{rate,z}$ | 1 double-sided |
+| Z jerk box | $\|u_z\| \leq u_{\max,z}$ | 1 double-sided |
 | XY velocity polygon | $\mathbf{n}_j^T v_{xy,k+1} \leq r_{vel}$ | 6 upper |
 | Z velocity box | $\|v_{z,k+1}\| \leq v_{\max,z}$ | 2 upper |
-| XY tilt polygon | $\mathbf{n}_j^T u_{xy} - \tan\phi_{\max}\cos(\pi/6)\, g \leq 0$ | 6 upper |
-| Z thrust box | $f_{\min}-g \leq u_z \leq \sqrt{f_{\max}^2 - u_{\max,xy}^2}-g$ | 1 double-sided |
-| **Total** | | **22 rows** |
+| XY acceleration polygon | $\mathbf{n}_j^T a_{xy,k+1} \leq r_{acc}$ | 6 upper |
+| Z acceleration box | $\|a_{z,k+1}\| \leq a_{\max,z}$ | 2 upper |
+| XY tilt polygon | based on $a_{k+1}+[0,0,g]^T$ | 6 upper |
+| Z thrust box | $f_{\min}-g \leq a_{z,k+1} \leq \sqrt{f_{\max}^2-a_{\max,xy}^2}-g$ | 1 double-sided |
+| **Total** | | **31 rows** |
 
 The problem has $N = 30$ stages, $\Delta t = 0.20\;\text{s}$, giving a
 prediction horizon of $6.0\;\text{s}$. HPIPM solves this OCP-QP with a
@@ -515,15 +497,15 @@ with warm-starting from the shifted previous solution.
 
 ### 3.9 Force-to-attitude mapping (SO(3) geometry)
 
-After the solver returns the optimal first control $u_0^*$, the force-to-
-attitude mapper constructs the desired rotation matrix
+After the solver returns the first predicted acceleration $a_1^*$, the
+force-to-attitude mapper constructs the desired rotation matrix
 $R_d = [\hat{b}_1 \;\; \hat{b}_2 \;\; \hat{b}_3] \in SO(3)$.
 
 **Step 1 — Desired specific force:**
 
 ```math
-\mathbf{f}_{des} = u_0^* + \begin{bmatrix}0\\0\\g\end{bmatrix}
-= \begin{bmatrix}u_x^*\\u_y^*\\u_z^* + g\end{bmatrix}
+\mathbf{f}_{des} = a_1^* + \begin{bmatrix}0\\0\\g\end{bmatrix}
+= \begin{bmatrix}a_x^*\\a_y^*\\a_z^* + g\end{bmatrix}
 ```
 
 **Step 2 — Body-Z axis** (thrust direction):
@@ -561,7 +543,7 @@ The resulting $R_d$ is converted to a unit quaternion $q_d$ and published as
 the desired attitude. PX4's inner attitude-rate controller then tracks this
 quaternion.
 
-> **Source:** [`geometry_mapper.hpp:L91‑L213`](include/mpc_controller/adapters/geometry_mapper.hpp)
+> **Source:** [`geometry_mapper.hpp`](include/adapters/geometry_mapper.hpp)
 > — `desiredSpecificForce()`, `sanitizeDesiredSpecificForce()`, `so3Transform()`, `compute()`.
 
 ### 3.10 PX4 thrust normalization
@@ -577,7 +559,7 @@ where $h \approx 0.60$ (default) is updated live by PX4's Hover Thrust
 Estimator (HTE). This linearized mapping is accurate near hover and saturates
 gracefully at high collective force.
 
-> **Source:** [`geometry_mapper.hpp:L237‑L252`](include/mpc_controller/adapters/geometry_mapper.hpp)
+> **Source:** [`geometry_mapper.hpp`](include/adapters/geometry_mapper.hpp)
 > — `specificForceToBodyFrdZ()`.
 
 ### 3.11 ENU↔NED / FLU↔FRD frame conversions
@@ -604,9 +586,9 @@ R_{NED/FRD} = C_{NED/ENU}\, R_{ENU/FLU}\, C_{FRD/FLU}
 Yaw conversion: $\psi_{NED} = \frac{\pi}{2} - \psi_{ENU}$, hence
 $\dot{\psi}_{NED} = -\dot{\psi}_{ENU}$.
 
-> **Source:** [`geometry_mapper.hpp:L268‑L298`](include/mpc_controller/adapters/geometry_mapper.hpp)
+> **Source:** [`geometry_mapper.hpp`](include/adapters/geometry_mapper.hpp)
 > — `fluEnuToFrdNed()`;
-> [`geometry_mapper.hpp:L421‑L424`](include/mpc_controller/adapters/geometry_mapper.hpp)
+> [`geometry_mapper.hpp`](include/adapters/geometry_mapper.hpp)
 > — `nedToEnu()`.
 
 ### 3.12 Quintic polynomial trajectory generation
@@ -669,20 +651,20 @@ are satisfied:
 
 | Quantity | XY limit | Z limit |
 |---|---|---|
-| Speed | $18\;\text{m/s}$ | $3\;\text{m/s}$ |
-| Acceleration | $6\;\text{m/s}^2$ | $5\;\text{m/s}^2$ |
-| Jerk | $8\;\text{m/s}^3$ | $4\;\text{m/s}^3$ |
+| Speed | $18\;\text{m/s}$ | $2.5\;\text{m/s}$ |
+| Acceleration | $8\;\text{m/s}^2$ | $8\;\text{m/s}^2$ |
+| Jerk | $6\;\text{m/s}^3$ | $6\;\text{m/s}^3$ |
 
-> **Source:** [`domain/model/types.hpp:L639‑L672`](include/mpc_controller/domain/model/types.hpp)
-> — `TrajectoryCurve::make()`;
-> [`domain/model/types.hpp:L615‑L637`](include/mpc_controller/domain/model/types.hpp)
-> — `TrajectoryCurve::create()` (iterative duration scaling).
+> **Source:** [`polynomial_curve.hpp`](include/trajectory/polynomial_curve.hpp)
+> — `TrajectoryCurve::make()` and `TrajectoryCurve::create()`;
+> [`trajectory_generator.cpp`](src/trajectory/trajectory_generator.cpp)
+> — planner limits applied to each mission leg.
 
 ### 3.13 Reference resampling for MPC horizon
 
-The reference generator publishes a dense timed trajectory at 50 Hz. The MPC
-independently resamples this into $N = 30$ prediction points with linear
-interpolation:
+The reference generator updates its timed trajectory topic at 100 Hz. Its
+trajectory points are spaced by 0.20 s. The MPC independently resamples the
+trajectory into $N = 30$ prediction points with linear interpolation:
 
 ```math
 t_k^{\text{ref}} = t_{\text{now}} + \sum_{i=0}^{k} \Delta t_i, \qquad k = 0, \ldots, N{-}1
@@ -702,16 +684,16 @@ trajectory points. Yaw interpolation uses the shortest angular difference:
 If the sample time exceeds the trajectory duration and `hold_after_end` is set,
 the last position is held with zero velocity, acceleration and yaw-rate.
 
-> **Source:** [`domain/model/types.hpp:L149‑L292`](include/mpc_controller/domain/model/types.hpp)
+> **Source:** [`polynomial_curve.hpp`](include/trajectory/polynomial_curve.hpp)
 > — `TrajectoryResampler`.
 
 ## 4. Mission and reference generation
 
 Mission schema version 1 is parsed by
-[`domain/mission/loader.cpp`](src/domain/mission/loader.cpp). The reference
-generator publishes a timed `ReferenceTrajectory` at 50 Hz. Its preview
-settings (`horizon_seconds: 30`, `sample_period_seconds: 0.1`) are not the
-MPC prediction horizon; the MPC independently samples 30 points at 0.20 s.
+[`mission_loader.cpp`](src/trajectory/mission_loader.cpp). The reference
+generator publishes a timed `ReferenceTrajectory` at 100 Hz. Its preview
+settings (`horizon_seconds: 30`, `sample_period_seconds: 0.2`) are not the MPC
+prediction horizon; the MPC independently samples 30 points at 0.20 s.
 
 The generator supports `takeoff`, navigation waypoints, `hold`,
 `changeSettings`, `rtl` and `land` items. Navigation segments use bounded
@@ -747,30 +729,33 @@ active External Mode, not a hot switch between controller implementations.
 
 ## 5. Repository layout
 
-The current source layout is intentionally compact:
+The core is split from the ROS 2 adapters and trajectory subsystem:
 
 ```text
-include/mpc_controller/
-  adapters/geometry_mapper.hpp       force, frame and state boundary mapping
-  application/                       control and mission runtime orchestration
-  compare/pid.hpp                    PX4 PID comparison reference adapter
-  domain/control/{limits,mpc}.hpp    control model, limits and HPIPM-facing MPC API
-  domain/mission/{loader,tracker,trajectory}.hpp
-  domain/model/types.hpp             dimensions, references, sampler and validation
-  ports/solver.hpp                   solver/OCP-QP contract
+include/
+  types.hpp, params.hpp              shared types and MPC parameters
+  model/linear_model.hpp             exact ZOH triple-integrator model
+  mpc/                               controller, QP storage and HPIPM wrapper
+  trajectory/                        mission loading, tracking and generation
+  reference/                         horizon extraction and resampling
+  estimation/                        measured-state admission
+  safety/                            runtime fallback and orchestration
+  adapters/                          force, frame and state boundary mapping
 src/
-  adapters/solver/hpipm.cpp          production OCP-QP adapter
-  application/                       runtime implementations
-  domain/mission/{loader,trajectory}.cpp
-  nodes/attitude_node.cpp             PX4 mode + vehicle-state bridge process
-  nodes/mpc_node.cpp                  MPC ROS node
-  nodes/pid_node.cpp                  PID comparison ROS node
-  nodes/reference_node.cpp            reference generator + mission CLI
+  model/, mpc/, trajectory/, safety/ core implementations
+ros2/
+  *_node.cpp                         thin ROS/PX4 adapters
+  launch/                            ROS launch files
 msg/                                  ROS message contracts
 srv/                                  runtime mission-load service
-config/                               controller and mission JSON configuration
+config/                               uav.yaml, trajectory.yaml, mpc.yaml and missions
 test/                                 unit, integration and system-test specifications
 tools/                                offline benchmark and solver probes
+third_party/
+  blasfeo/                            pinned BLASFEO submodule
+  hpipm/                              pinned HPIPM submodule
+  px4_msgs/                           PX4 v1.17.0 message definitions
+  px4-ros2-interface-lib/             px4_ros2_cpp release/1.17
 ```
 
 The old discrete `MpcMissionPlan`/`MpcMissionWaypoint` interfaces are no
@@ -778,12 +763,14 @@ longer generated by CMake. The controller path uses `ReferenceTrajectory`.
 
 ## 6. Build and run
 
-Requirements are ROS 2 Jazzy, `px4_msgs`, `px4_ros2_cpp`, Eigen, nlohmann-json,
-Gazebo and a PX4 checkout matching the Makefile guard. The default simulator
-profile is `gz_x500`; the default DDS port is 8889.
+Requirements are ROS 2 Jazzy, Eigen, nlohmann-json, Gazebo and a PX4 checkout
+matching the Makefile guard. `px4_msgs` v1.17 and `px4_ros2_cpp` from
+`release/1.17` are pinned submodules and built with the package. The default
+simulator profile is `gz_x500`; the default DDS port is 8889.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
+git submodule update --init --recursive
 make build
 source install/local_setup.bash
 
@@ -844,25 +831,34 @@ it is not a claim that the current native HPIPM branch has passed the same run.
 
 ## 8. Configuration snapshot
 
-The authoritative runtime values are in
-[`config/controller.yaml`](config/controller.yaml):
+The authoritative runtime values are split across
+[`config/uav.yaml`](config/uav.yaml),
+[`config/trajectory.yaml`](config/trajectory.yaml), and
+[`config/mpc.yaml`](config/mpc.yaml):
 
 | Group | Current value |
 | --- | --- |
 | Loop | `update_rate_hz: 100` |
 | MPC grid | `dt_first: 0.20`, `dt_later: 0.20`, `N=30`, `6.0 s` |
 | Deadline | `solver_deadline_seconds: 0.009`, `max_iterations: 50` |
-| Model lag | `[0.25, 0.25, 0.08] s` |
+| Model | $x=[p,v,a]$, $u=\mathrm{jerk}$, exact ZOH |
 | XY weights | `q_xy [80,550,2]`, `s_xy [100,600,4]` |
 | Z weights | `q_z [200,350,2]`, `s_z [300,400,4]` |
-| Control weights | `R_xy 1.5`, `R_delta_xy 40`, `R_z 4`, `R_delta_z 10` |
+| Jerk weights | `R_xy 1.5`, `R_delta_xy 40`, `R_z 4`, `R_delta_z 10` |
 | Speed limits | XY `18`, Z `3` m/s |
-| Command limits | XY `6`, Z `3` m/s² |
-| Command-rate limits | XY `8`, Z `4` m/s³ |
-| Mission planner limits | XY accel `6`, Z accel `5`, XY jerk `8`, Z jerk `4` |
-| Force/tilt envelope | collective `1..16` m/s², total tilt `35°` |
-| State admission | timeout `0.25 s`, max skew `0.10 s` |
-| Reference publication | 50 Hz; visualization 20 Hz |
+| Jerk limits | XY `6`, Z `3` m/s³ |
+| Jerk-rate limits | XY `8`, Z `4` m/s⁴ |
+| Trajectory generator caps | speed XY/Z `18/2.5`, accel XY/Z `8/8`, jerk XY/Z `6/6` |
+| MPC hard bounds | speed XY/Z `18/3`, accel XY/Z `6/5`, jerk XY/Z `6/3`, jerk-rate XY/Z `8/4` |
+| Force/tilt envelope | collective `1..16` m/s², total tilt `45°` |
+| State admission | bridge timeout `0.25 s`, max skew `0.10 s`; MPC `strict_validation: false` |
+| Measured Z-acceleration gate | threshold `5.0 m/s²` configured; magnitude check disabled while strict validation is false |
+| State bridge / reference publication | 50 Hz / 100 Hz; trajectory sample spacing `0.20 s`; visualization 20 Hz |
+
+Trajectory generator caps bound the generated mission curve and travel with the
+reference message. The current [`ControlRuntime`](src/safety/control_runtime.cpp)
+does not forward those per-reference limits to the MPC; HPIPM uses the fixed
+hard bounds from `config/mpc.yaml`.
 
 The runtime uses the HPIPM coupled OCP-QP backend directly. There is no
 runtime solver selector or ADMM compatibility parameter; benchmark output

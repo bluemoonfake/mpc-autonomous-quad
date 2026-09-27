@@ -3,7 +3,7 @@ uint64 trajectory_id
 uint64 sequence
 
 # Current feedback state used as x0=[p,v,a] by HPIPM.
-# XY acceleration is the model-consistent observer estimate; Z is measured.
+# Acceleration is taken directly from the admitted vehicle-state message.
 float64[3] measured_position
 float64[3] measured_velocity
 float64[3] measured_acceleration

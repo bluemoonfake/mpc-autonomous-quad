@@ -1,8 +1,8 @@
-#include "mpc_controller/domain/mission/loader.hpp"
+#include <string>
 
 #include <gtest/gtest.h>
 
-#include <string>
+#include "trajectory/mission_loader.hpp"
 
 namespace {
 
@@ -52,4 +52,4 @@ TEST(MissionJsonParser, ParsesRuntimeReturnToStartItem) {
   EXPECT_EQ(mission.items.back().type, mpc_controller::mission::ItemType::Rtl);
 }
 
-} // namespace
+}  // namespace

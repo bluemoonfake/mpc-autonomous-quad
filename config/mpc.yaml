@@ -1,0 +1,41 @@
+mpc_controller_node:
+  ros__parameters:
+    update_rate_hz: 100.0
+    strict_validation: false
+    reference_timeout_seconds: 1.5
+    state_timeout_seconds: 0.25
+    output_frame_id: map
+
+    # Prediction grid and HPIPM solve budget.
+    dt_first: 0.2
+    dt_later: 0.2
+    solver_deadline_seconds: 0.009
+    max_iterations: 50
+    solver_absolute_tolerance: 1.0e-5
+    solver_relative_tolerance: 1.0e-5
+
+    # Stage and terminal weights ordered [position, velocity, acceleration].
+    q_xy: [80.0, 550.0, 2.0]
+    s_xy: [100.0, 600.0, 4.0]
+    q_z: [200.0, 350.0, 2.0]
+    s_z: [300.0, 400.0, 4.0]
+    jerk_weight_xy: 1.5
+    jerk_rate_weight_xy: 40.0
+    jerk_weight_z: 4.0
+    jerk_rate_weight_z: 10.0
+
+    # Controller operating envelope for x=[p,v,a], u=jerk.
+    max_speed_xy: 18.0
+    max_acceleration_xy: 6.0
+    max_jerk_xy: 6.0
+    max_jerk_rate_xy: 8.0
+    max_speed_z: 3.0
+    max_acceleration_z: 5.0
+    max_jerk_z: 3.0
+    max_jerk_rate_z: 4.0
+
+    # Bounded command used only while MPC is invalid.
+    recovery_velocity_gain: 1.0
+    recovery_position_gain_z: 0.5
+    recovery_max_acceleration_xy: 2.5
+    recovery_max_acceleration_z: 1.5

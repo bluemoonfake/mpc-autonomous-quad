@@ -32,27 +32,33 @@ option(MPC_BUILD_SOLVER_BENCHMARK
   OFF)
 
 if(MPC_ENABLE_HPIPM)
-  # HPIPM is built as an OCP-QP backend.  Keep both revisions pinned so an
-  # offline/embedded build cannot silently change numerical behavior.
+  # HPIPM and BLASFEO are pinned Git submodules. Initialize them with:
+  # git submodule update --init --recursive
+  set(_mpc_blasfeo_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/blasfeo")
+  set(_mpc_hpipm_source "${CMAKE_CURRENT_SOURCE_DIR}/third_party/hpipm")
+  if(NOT EXISTS "${_mpc_blasfeo_source}/CMakeLists.txt" OR
+     NOT EXISTS "${_mpc_hpipm_source}/CMakeLists.txt")
+    message(FATAL_ERROR
+      "HPIPM submodules are missing; run: git submodule update --init --recursive")
+  endif()
+
   set(TARGET "${MPC_BLASFEO_TARGET}" CACHE STRING "" FORCE)
   set(BLASFEO_EXAMPLES OFF CACHE BOOL "" FORCE)
   set(BLASFEO_TESTING OFF CACHE BOOL "" FORCE)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-  FetchContent_Declare(blasfeo
-    URL https://github.com/giaf/blasfeo/archive/60493284741b3e4e5b0bf25155221d4b5f0b2232.tar.gz
-    URL_HASH SHA256=e6d28ff323693f54dc47f10a0bc86bf9a3441ed7881c5caa8500954063b8d81a
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-  FetchContent_MakeAvailable(blasfeo)
+  add_subdirectory(
+    "${_mpc_blasfeo_source}"
+    "${CMAKE_CURRENT_BINARY_DIR}/third_party/blasfeo"
+    EXCLUDE_FROM_ALL)
 
   set(TARGET "${MPC_HPIPM_TARGET}" CACHE STRING "" FORCE)
   set(HPIPM_TESTING OFF CACHE BOOL "" FORCE)
   set(HPIPM_FIND_BLASFEO OFF CACHE BOOL "" FORCE)
-  set(BLASFEO_PATH "${blasfeo_SOURCE_DIR}" CACHE PATH "" FORCE)
-  FetchContent_Declare(hpipm
-    URL https://github.com/giaf/hpipm/archive/bad1123a96136fce3cdd8bbcbe24b853d012b840.tar.gz
-    URL_HASH SHA256=d65ae2bab6467dbfc96759833c351ea28ad3f6d74dd668b185ee144001ad8d05
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-  FetchContent_MakeAvailable(hpipm)
+  set(BLASFEO_PATH "${_mpc_blasfeo_source}" CACHE PATH "" FORCE)
+  add_subdirectory(
+    "${_mpc_hpipm_source}"
+    "${CMAKE_CURRENT_BINARY_DIR}/third_party/hpipm"
+    EXCLUDE_FROM_ALL)
 else()
   message(FATAL_ERROR
     "MPC_ENABLE_HPIPM=OFF is unsupported on hpipm_mpc_controller; "
@@ -133,36 +139,38 @@ target_link_libraries(mpc_common INTERFACE Eigen3::Eigen)
 rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} "rosidl_typesupport_cpp")
 
 add_library(mpc_mission STATIC
-  src/domain/mission/trajectory.cpp
-  src/domain/mission/loader.cpp)
+  src/trajectory/trajectory_generator.cpp
+  src/trajectory/mission_loader.cpp)
 target_compile_features(mpc_mission PUBLIC cxx_std_17)
 target_link_libraries(mpc_mission PUBLIC
   mpc_common nlohmann_json::nlohmann_json)
 
 add_library(mpc_solver STATIC
-  src/adapters/solver/hpipm.cpp)
+  src/mpc/hpipm_solver.cpp
+  src/model/linear_model.cpp)
 target_compile_features(mpc_solver PUBLIC cxx_std_17)
 target_link_libraries(mpc_solver PUBLIC mpc_common PRIVATE hpipm)
 
 add_library(mpc_control_application STATIC
-  src/application/control_runtime.cpp)
+  src/safety/control_runtime.cpp
+  src/safety/fallback.cpp)
 target_compile_features(mpc_control_application PUBLIC cxx_std_17)
 target_link_libraries(mpc_control_application PUBLIC mpc_common mpc_solver)
 
 add_library(mpc_mission_application STATIC
-  src/application/mission_runtime.cpp)
+  src/trajectory/mission_runtime.cpp)
 target_compile_features(mpc_mission_application PUBLIC cxx_std_17)
 target_link_libraries(mpc_mission_application PUBLIC mpc_common mpc_mission)
 
 add_executable(mpc_controller_node
-  src/nodes/mpc_node.cpp)
+  ros2/mpc_node.cpp)
 target_compile_features(mpc_controller_node PRIVATE cxx_std_17)
 ament_target_dependencies(mpc_controller_node rclcpp std_msgs)
 target_link_libraries(mpc_controller_node
   mpc_control_application "${cpp_typesupport_target}")
 
 add_executable(reference_generator_node
-  src/nodes/reference_node.cpp)
+  ros2/reference_node.cpp)
 target_compile_features(reference_generator_node PRIVATE cxx_std_17)
 ament_target_dependencies(reference_generator_node
   rclcpp std_msgs std_srvs visualization_msgs)
@@ -170,14 +178,14 @@ target_link_libraries(reference_generator_node
   mpc_mission_application "${cpp_typesupport_target}")
 
 add_executable(px4_attitude_mode_node
-  src/nodes/attitude_node.cpp)
+  ros2/attitude_mode_node.cpp)
 target_compile_features(px4_attitude_mode_node PRIVATE cxx_std_17)
 ament_target_dependencies(px4_attitude_mode_node
   rclcpp px4_msgs px4_ros2_cpp std_msgs std_srvs)
 target_link_libraries(px4_attitude_mode_node
   mpc_common px4_ros2_cpp::px4_ros2_cpp "${cpp_typesupport_target}")
 
-add_executable(pid_mode_node src/nodes/pid_node.cpp)
+add_executable(pid_mode_node ros2/pid_mode_node.cpp)
 ament_target_dependencies(pid_mode_node rclcpp px4_msgs px4_ros2_cpp std_msgs)
 target_link_libraries(pid_mode_node
   mpc_common px4_ros2_cpp::px4_ros2_cpp "${cpp_typesupport_target}")
@@ -219,6 +227,13 @@ if(BUILD_TESTING)
     test/unit/adapters/geometry_mapper/state_test.cpp)
   target_link_libraries(state_mapper_test mpc_common)
 
+  ament_add_gtest(mpc_message_mapper_test
+    test/unit/adapters/mpc_message_mapper_test.cpp)
+  ament_target_dependencies(mpc_message_mapper_test builtin_interfaces std_msgs)
+  target_link_libraries(mpc_message_mapper_test
+    mpc_control_application mpc_mission_application
+    "${cpp_typesupport_target}")
+
   ament_add_gtest(mission_progress_tracker_test
     test/unit/domain/mission/tracker_test.cpp)
   target_link_libraries(mission_progress_tracker_test mpc_common)
@@ -238,6 +253,9 @@ if(BUILD_TESTING)
   ament_add_gtest(acceleration_envelope_test
     test/unit/ports/acceleration_envelope_test.cpp)
   target_link_libraries(acceleration_envelope_test mpc_common mpc_solver)
+
+  ament_add_gtest(linear_model_test test/unit/model/linear_model_test.cpp)
+  target_link_libraries(linear_model_test mpc_common mpc_solver)
 endif()
 
 if(MPC_BUILD_SOLVER_BENCHMARK)
@@ -264,7 +282,7 @@ install(TARGETS
   DESTINATION lib/${PROJECT_NAME})
 
 install(FILES
-  launch/mpc_external_mode.launch.py
+  ros2/launch/mpc_external_mode.launch.py
   DESTINATION share/${PROJECT_NAME}/launch)
 
 ament_export_include_directories(include)

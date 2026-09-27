@@ -1,0 +1,14 @@
+[submodule "third_party/blasfeo"]
+	path = third_party/blasfeo
+	url = https://github.com/giaf/blasfeo.git
+[submodule "third_party/hpipm"]
+	path = third_party/hpipm
+	url = https://github.com/giaf/hpipm.git
+[submodule "third_party/px4_msgs"]
+	path = third_party/px4_msgs
+	url = https://github.com/PX4/px4_msgs.git
+	branch = release/1.17
+[submodule "third_party/px4-ros2-interface-lib"]
+	path = third_party/px4-ros2-interface-lib
+	url = https://github.com/Auterion/px4-ros2-interface-lib.git
+	branch = release/1.17

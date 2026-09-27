@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "mission": {
+    "defaults": {"tpmc": []},
+    "items": [{"id": "takeoff", "type": "takeoff", "z": 5.0}]
+  }
+}

@@ -1,0 +1,24 @@
+reference_generator_node:
+  ros__parameters:
+    mission_acceptance_radius_m: 2.5
+    mission_acceptance_speed_m_s: 2.0
+    mission_speed_override_m_s: 0.0
+    frame_id: map
+    hold_yaw_rad: 0.0
+    state_timeout_seconds: 0.25
+    horizon_seconds: 30.0
+    sample_period_seconds: 0.2
+    planner_max_speed_xy_m_s: 18.0
+    planner_max_speed_z_m_s: 2.5
+    planner_max_acceleration_xy_m_s2: 8.0
+    planner_max_acceleration_z_m_s2: 8.0
+    planner_max_jerk_xy_m_s3: 6.0
+    planner_max_jerk_z_m_s3: 6.0
+    publish_rate_hz: 100.0
+    visualization_enabled: true
+    visualization_publish_rate_hz: 20.0
+
+pid_mode_node:
+  ros__parameters:
+    frame_id: map
+    reference_timeout_seconds: 1.5

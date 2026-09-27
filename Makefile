@@ -1,14 +1,16 @@
 # Compact simulator orchestration for the PX4 External MPC Mode path.
 #
 # The Makefile does not arm PX4 and does not change PX4 failsafe parameters.
-# PX4 and px4_msgs remain external dependencies of this source-only branch.
+# PX4 firmware remains external; px4_msgs and px4_ros2_cpp are pinned here.
 
 SHELL := /bin/bash
 
 ROS_SETUP ?= /opt/ros/jazzy/setup.bash
 PX4_DIR ?= $(firstword $(wildcard $(CURDIR)/third_party/PX4-Autopilot /tmp/mpc_controller_PX4-Autopilot_backup $(HOME)/PX4_17/PX4-Autopilot $(HOME)/Dev/PX4_tracker/PX4-Autopilot))
-PX4_MSGS_SETUP ?= $(firstword $(wildcard $(CURDIR)/install/px4_msgs/local_setup.bash $(CURDIR)/install/ros_px4_msgs/local_setup.bash /tmp/mpc_controller_px4_msgs_install.*/local_setup.bash $(HOME)/Dev/precision-land/install/local_setup.bash))
+PX4_MSGS_SETUP ?=
 ROS_WORKSPACE_SETUP ?= $(CURDIR)/install/local_setup.bash
+PX4_MSGS_SOURCE := $(CURDIR)/third_party/px4_msgs
+PX4_ROS2_CPP_SOURCE := $(CURDIR)/third_party/px4-ros2-interface-lib/px4_ros2_cpp
 PX4_TARGET ?= px4_sitl
 PX4_SIM ?= gz_x500
 PX4_SYS_ID ?= 2
@@ -173,14 +175,20 @@ help:
 
 check-build:
 	@test -f "$(ROS_SETUP)" || { echo "Missing ROS setup: $(ROS_SETUP)"; exit 1; }
+	@test -f "$(PX4_MSGS_SOURCE)/package.xml" || { echo "px4_msgs submodule is missing; run: git submodule update --init --recursive"; exit 1; }
+	@test -f "$(PX4_ROS2_CPP_SOURCE)/package.xml" || { echo "px4_ros2_interface_lib submodule is missing; run: git submodule update --init --recursive"; exit 1; }
 	@source "$(ROS_SETUP)"; \
 	if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; \
 	if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; \
 	command -v ros2 >/dev/null || { echo "ros2 is not available in PATH"; exit 1; }; \
-	command -v colcon >/dev/null || { echo "colcon is not available in PATH"; exit 1; }; \
-	ros2 pkg prefix px4_msgs >/dev/null || { echo "px4_msgs is not available; set PX4_MSGS_SETUP"; exit 1; }
+	command -v colcon >/dev/null || { echo "colcon is not available in PATH"; exit 1; }
 
 check: check-build
+	@source "$(ROS_SETUP)"; \
+	if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; \
+	if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; \
+	ros2 pkg prefix px4_msgs >/dev/null || { echo "px4_msgs is not installed; run 'make build'"; exit 1; }; \
+	ros2 pkg prefix px4_ros2_cpp >/dev/null || { echo "px4_ros2_cpp is not installed; run 'make build'"; exit 1; }
 	@test -n "$(PX4_DIR)" && test -d "$(PX4_DIR)" || { echo "PX4_DIR is not set or does not exist"; exit 1; }
 	@source "$(ROS_SETUP)"; command -v $(DDS_AGENT) >/dev/null || { echo "Missing DDS agent: $(DDS_AGENT)"; exit 1; }
 	@source "$(ROS_SETUP)"; command -v gz >/dev/null || { echo "gz is not available in PATH"; exit 1; }
@@ -290,7 +298,8 @@ build: check-build
 	if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; \
 	if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; \
 	CMAKE_BUILD_PARALLEL_LEVEL=$(ROS_BUILD_PARALLEL_WORKERS) \
-	colcon build --base-paths . --packages-select $(ROS_PACKAGE) \
+	colcon build --base-paths "$(PX4_MSGS_SOURCE)" "$(PX4_ROS2_CPP_SOURCE)" . \
+		--packages-up-to $(ROS_PACKAGE) \
 		--parallel-workers $(ROS_BUILD_PARALLEL_WORKERS) $(ROS_BUILD_ARGS)
 
 px4: check

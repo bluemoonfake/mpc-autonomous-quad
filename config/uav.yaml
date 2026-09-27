@@ -1,0 +1,13 @@
+vehicle_state_bridge_node:
+  ros__parameters:
+    state_timeout_seconds: 0.25
+    max_sample_skew_seconds: 0.10
+    publish_rate_hz: 50.0
+
+mpc_controller_node:
+  ros__parameters:
+    # UAV and PX4 force/attitude envelope.
+    max_measured_acceleration_z_m_s2: 5.0
+    min_collective_specific_force_m_s2: 1.0
+    max_collective_specific_force_m_s2: 16.0
+    max_tilt: 0.785398
