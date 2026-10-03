@@ -1,10 +1,16 @@
 reference_generator_node:
   ros__parameters:
-    mission_acceptance_radius_m: 2.5
-    mission_acceptance_speed_m_s: 2.0
+    use_sim_time: false
+    mission_acceptance_radius_m: 4.5
+    mission_acceptance_speed_m_s: 5.0
     mission_speed_override_m_s: 0.0
     frame_id: map
     hold_yaw_rad: 0.0
+    # Follow trajectory course; waypoint headings do not override yaw.
+    yaw_max_rate_rad_s: 0.6
+    yaw_max_acceleration_rad_s2: 1.2
+    yaw_response_time_s: 0.5
+    yaw_min_speed_m_s: 0.3
     state_timeout_seconds: 0.25
     horizon_seconds: 30.0
     sample_period_seconds: 0.2

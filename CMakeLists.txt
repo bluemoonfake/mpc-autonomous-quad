@@ -106,6 +106,7 @@ find_package(nlohmann_json REQUIRED)
 find_package(px4_msgs REQUIRED)
 find_package(px4_ros2_cpp REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
@@ -165,7 +166,7 @@ target_link_libraries(mpc_mission_application PUBLIC mpc_common mpc_mission)
 add_executable(mpc_controller_node
   ros2/mpc_node.cpp)
 target_compile_features(mpc_controller_node PRIVATE cxx_std_17)
-ament_target_dependencies(mpc_controller_node rclcpp std_msgs)
+ament_target_dependencies(mpc_controller_node rclcpp sensor_msgs std_msgs)
 target_link_libraries(mpc_controller_node
   mpc_control_application "${cpp_typesupport_target}")
 
@@ -192,6 +193,7 @@ target_link_libraries(pid_mode_node
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_pytest REQUIRED)
   ament_add_gtest(pid_reference_test test/unit/compare/pid_test.cpp)
   target_link_libraries(pid_reference_test mpc_common)
 
@@ -202,6 +204,19 @@ if(BUILD_TESTING)
   ament_add_gtest(control_runtime_test
     test/unit/application/control_runtime_test.cpp)
   target_link_libraries(control_runtime_test mpc_control_application)
+
+  ament_add_gtest(input_timing_test
+    test/unit/application/input_timing_test.cpp)
+  target_link_libraries(input_timing_test mpc_common)
+
+  ament_add_gtest(gazebo_rotor_disturbance_test
+    test/unit/estimation/gazebo_rotor_disturbance_test.cpp)
+  target_link_libraries(gazebo_rotor_disturbance_test mpc_common)
+
+  ament_add_pytest_test(mpc_input_timing_integration_test
+    test/integration/control/input_timing_test.py
+    ENV "MPC_CONTROLLER_NODE=$<TARGET_FILE:mpc_controller_node>"
+    TIMEOUT 60)
 
   ament_add_gtest(mission_trajectory_test
     test/unit/domain/mission/trajectory_test.cpp)
@@ -261,7 +276,8 @@ endif()
 if(MPC_BUILD_SOLVER_BENCHMARK)
   add_executable(mpc_solver_benchmark tools/mpc_solver_benchmark.cpp)
   target_compile_features(mpc_solver_benchmark PRIVATE cxx_std_17)
-  target_link_libraries(mpc_solver_benchmark PRIVATE mpc_common mpc_solver)
+  target_link_libraries(mpc_solver_benchmark PRIVATE
+    mpc_common mpc_solver nlohmann_json::nlohmann_json)
 endif()
 
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})

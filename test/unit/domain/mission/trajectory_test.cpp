@@ -116,6 +116,50 @@ TEST(MissionTrajectory, ProducesDeterministicRollingHorizonWithoutRos) {
   EXPECT_GT(first.samples.front().velocity[2], 0.0);
 }
 
+TEST(MissionTrajectory, StopToStopSprintCruisesAt18WithMissionAccelerationAndPlannerJerk) {
+  auto mission = makeSingleWaypointMission(100.0, 1.0);
+  mission.defaults.horizontal_velocity_m_s = 18.0;
+  mission.defaults.maximum_acceleration_m_s2 = 6.0;
+  mission.defaults.maximum_jerk_m_s3 = 8.0;
+  mpc_controller::mission::MissionTrajectory::Config config;
+  config.planner_max_speed_xy_m_s = 18.0;
+  config.planner_max_acceleration_xy_m_s2 = 8.0;
+  config.planner_max_jerk_xy_m_s3 = 6.0;
+  config.horizon_seconds = 12.0;
+  config.sample_period_seconds = 0.01;
+  mpc_controller::mission::MissionTrajectory generator(config);
+  std::string error;
+  ASSERT_TRUE(generator.setMission(mission, error)) << error;
+  ASSERT_TRUE(generator.start(0.0));
+  const auto update = generator.update(0.0);
+  ASSERT_EQ(update.samples.size(), 1201U);
+  double peak_speed = 0.0;
+  int cruise_samples = 0;
+  for (std::size_t index = 0; index < update.samples.size(); ++index) {
+    const auto &point = update.samples[index];
+    const double speed = std::hypot(point.velocity[0], point.velocity[1]);
+    peak_speed = std::max(peak_speed, speed);
+    EXPECT_LE(speed, 18.0 + 1e-9);
+    EXPECT_LE(std::hypot(point.acceleration[0], point.acceleration[1]), 6.0 + 1e-9);
+    if (std::abs(speed - 18.0) < 1e-9) {
+      ++cruise_samples;
+      EXPECT_NEAR(point.acceleration[0], 0.0, 1e-9);
+    }
+    if (index > 0U) {
+      EXPECT_LE(
+        std::abs(point.acceleration[0] - update.samples[index - 1].acceleration[0]) /
+          config.sample_period_seconds,
+        6.0 + 1e-9
+      );
+    }
+  }
+  EXPECT_NEAR(peak_speed, 18.0, 1e-9);
+  EXPECT_GE(cruise_samples, 150);
+  EXPECT_EQ(update.samples.back().position, (std::array<double, 3>{100.0, 0.0, 1.0}));
+  EXPECT_EQ(update.samples.back().velocity, (std::array<double, 3>{}));
+  EXPECT_EQ(update.samples.back().acceleration, (std::array<double, 3>{}));
+}
+
 TEST(MissionTrajectory, AdvancesUsingMeasuredVehicleState) {
   mpc_controller::mission::MissionTrajectory generator({});
   std::string error;
@@ -190,6 +234,127 @@ TEST(MissionTrajectory, BindsLocalMissionToMeasuredStartYaw) {
   const auto initial_reference = generator.update(0.0);
   ASSERT_FALSE(initial_reference.samples.empty());
   EXPECT_NEAR(initial_reference.samples.front().yaw, M_PI_2, 1.0e-12);
+}
+
+TEST(MissionTrajectory, FollowsCourseSmoothlyAcrossWaypointsAndRetainsFinalYaw) {
+  auto mission = makeFlyThroughMission();
+  // Explicit mission headings must not override course-following yaw.
+  for (auto &item : mission.items) {
+    item.waypoint.heading_rad = -1.2;
+  }
+  mpc_controller::mission::MissionTrajectory::Config config;
+  config.horizon_seconds = 5.0;
+  mpc_controller::mission::MissionTrajectory generator(config);
+  std::string error;
+  ASSERT_TRUE(generator.setMission(mission, error)) << error;
+  mpc_controller::mission::MissionTrajectory::VehicleState state;
+  state.position = {0.0, 0.0, 1.0};
+  state.yaw = 0.7;
+  state.valid = true;
+  generator.updateVehicleState(state);
+  ASSERT_TRUE(generator.start(0.0));
+  auto previous = generator.update(0.0).samples.front();
+  EXPECT_DOUBLE_EQ(previous.yaw, state.yaw);
+  EXPECT_DOUBLE_EQ(previous.yaw_rate, 0.0);
+  double largest_turn = 0.0;
+  bool completed = false;
+  constexpr double dt = 0.01;
+  for (int tick = 1; tick <= 4000; ++tick) {
+    state.position = previous.position;
+    state.velocity = previous.velocity;
+    state.yaw = previous.yaw;
+    generator.updateVehicleState(state);
+    const auto update = generator.update(tick * dt);
+    const auto &point = update.samples.front();
+    const double delta =
+      std::atan2(std::sin(point.yaw - previous.yaw), std::cos(point.yaw - previous.yaw));
+    EXPECT_LE(std::abs(point.yaw_rate), config.yaw_max_rate_rad_s + 1e-10);
+    EXPECT_LE(
+      std::abs(point.yaw_rate - previous.yaw_rate), config.yaw_max_acceleration_rad_s2 * dt + 1e-10
+    );
+    EXPECT_NEAR(delta, 0.5 * (point.yaw_rate + previous.yaw_rate) * dt, 1e-10);
+    for (std::size_t index = 1; index < update.samples.size(); ++index) {
+      EXPECT_LE(
+        std::abs(update.samples[index].yaw_rate - update.samples[index - 1].yaw_rate),
+        config.yaw_max_acceleration_rad_s2 * config.sample_period_seconds + 1e-10
+      );
+    }
+    const auto repeated = generator.update(tick * dt);
+    EXPECT_DOUBLE_EQ(repeated.samples.front().yaw, point.yaw);
+    EXPECT_DOUBLE_EQ(repeated.samples.front().yaw_rate, point.yaw_rate);
+    largest_turn = std::max(largest_turn, std::abs(point.yaw - 0.7));
+    completed = completed || update.mission_completed;
+    previous = point;
+  }
+  EXPECT_TRUE(completed);
+  EXPECT_GT(largest_turn, 0.2);
+  EXPECT_DOUBLE_EQ(previous.yaw_rate, 0.0);
+  EXPECT_DOUBLE_EQ(generator.update(41.0).samples.front().yaw, previous.yaw);
+  generator.reset();
+  state.yaw = -0.9;
+  generator.updateVehicleState(state);
+  ASSERT_TRUE(generator.start(42.0));
+  const auto restarted = generator.update(42.0).samples.front();
+  EXPECT_DOUBLE_EQ(restarted.yaw, -0.9);
+  EXPECT_DOUBLE_EQ(restarted.yaw_rate, 0.0);
+}
+
+TEST(MissionTrajectory, FollowsShortestTurnAcrossPiAndIgnoresPreviewLength) {
+  auto mission = makeSingleWaypointMission(20.0, 1.0);
+  mission.items.front().waypoint.position_enu[1] = 8.0;
+  mpc_controller::mission::MissionTrajectory::Config config;
+  config.horizon_seconds = 0.2;
+  mpc_controller::mission::MissionTrajectory short_preview(config);
+  config.horizon_seconds = 30.0;
+  mpc_controller::mission::MissionTrajectory long_preview(config);
+  mpc_controller::mission::MissionTrajectory::VehicleState state;
+  state.position = {0.0, 0.0, 1.0};
+  state.yaw = M_PI - 0.1;
+  state.valid = true;
+  std::string error;
+  for (auto *generator : {&short_preview, &long_preview}) {
+    ASSERT_TRUE(generator->setMission(mission, error)) << error;
+    generator->updateVehicleState(state);
+    ASSERT_TRUE(generator->start(0.0));
+  }
+  double final_yaw = state.yaw;
+  for (int tick = 0; tick <= 1000; ++tick) {
+    const auto short_point = short_preview.update(tick * 0.01).samples.front();
+    const auto long_point = long_preview.update(tick * 0.01).samples.front();
+    EXPECT_DOUBLE_EQ(short_point.yaw, long_point.yaw);
+    EXPECT_DOUBLE_EQ(short_point.yaw_rate, long_point.yaw_rate);
+    EXPECT_GE(short_point.yaw_rate, -1e-10);
+    final_yaw = short_point.yaw;
+  }
+  const double expected = state.yaw + std::atan2(40.0, 100.0);
+  EXPECT_NEAR(
+    std::atan2(std::sin(final_yaw - expected), std::cos(final_yaw - expected)), 0.0, 0.03
+  );
+  EXPECT_LT(final_yaw, 0.0);
+}
+
+TEST(MissionTrajectory, RejectsInvalidYawLimits) {
+  mpc_controller::mission::MissionTrajectory::Config config;
+  config.yaw_max_acceleration_rad_s2 = 0.0;
+  mpc_controller::mission::MissionTrajectory generator(config);
+  std::string error;
+  ASSERT_TRUE(generator.setMission(makeMission(), error));
+  EXPECT_FALSE(generator.start(0.0));
+}
+
+TEST(MissionTrajectory, UsesConfiguredHoldYawWhenStartedWithoutVehicleState) {
+  mpc_controller::mission::MissionTrajectory::Config config;
+  config.reference.hold_yaw_rad = 0.8;
+  mpc_controller::mission::MissionTrajectory generator(config);
+  std::string error;
+  ASSERT_TRUE(generator.setMission(makeMission(), error)) << error;
+  ASSERT_TRUE(generator.start(0.0));
+  const auto update = generator.update(0.0);
+  ASSERT_FALSE(update.samples.empty());
+  for (const auto &sample : update.samples) {
+    EXPECT_DOUBLE_EQ(sample.yaw, 0.8);
+    EXPECT_DOUBLE_EQ(sample.yaw_rate, 0.0);
+  }
 }
 
 TEST(MissionTrajectory, ChangeSettingsApplyOnlyToFollowingWaypoints) {

@@ -70,6 +70,10 @@ public:
     declareAndGet("mission_acceptance_speed_m_s", acceptance_speed_m_s_);
     declareAndGet("mission_speed_override_m_s", speed_override_m_s_);
     declareAndGet("hold_yaw_rad", hold_yaw_rad_);
+    declareAndGet("yaw_max_rate_rad_s", yaw_max_rate_rad_s_);
+    declareAndGet("yaw_max_acceleration_rad_s2", yaw_max_acceleration_rad_s2_);
+    declareAndGet("yaw_response_time_s", yaw_response_time_s_);
+    declareAndGet("yaw_min_speed_m_s", yaw_min_speed_m_s_);
     declareAndGet("state_timeout_seconds", state_timeout_seconds_);
     declareAndGet("horizon_seconds", horizon_seconds_);
     declareAndGet("sample_period_seconds", sample_period_seconds_);
@@ -95,6 +99,8 @@ public:
       positiveFinite(planner_max_acceleration_xy_m_s2_) &&
       positiveFinite(planner_max_acceleration_z_m_s2_) &&
       positiveFinite(planner_max_jerk_xy_m_s3_) && positiveFinite(planner_max_jerk_z_m_s3_) &&
+      positiveFinite(yaw_max_rate_rad_s_) && positiveFinite(yaw_max_acceleration_rad_s2_) &&
+      positiveFinite(yaw_response_time_s_) && positiveFinite(yaw_min_speed_m_s_) &&
       positiveFinite(publish_rate_hz_) && positiveFinite(state_timeout_seconds_) &&
       horizon_seconds_ >= sample_period_seconds_;
     if (!valid_config_) {
@@ -105,6 +111,10 @@ public:
     mpc_controller::mission::MissionTrajectory::Config config;
     config.reference.hold_position = hold_position_;
     config.reference.hold_yaw_rad = hold_yaw_rad_;
+    config.yaw_max_rate_rad_s = yaw_max_rate_rad_s_;
+    config.yaw_max_acceleration_rad_s2 = yaw_max_acceleration_rad_s2_;
+    config.yaw_response_time_s = yaw_response_time_s_;
+    config.yaw_min_speed_m_s = yaw_min_speed_m_s_;
     config.acceptance_radius_m = acceptance_radius_m_;
     config.acceptance_speed_m_s = acceptance_speed_m_s_;
     config.speed_override_m_s = speed_override_m_s_;
@@ -467,6 +477,10 @@ private:
   std::array<double, 3> hold_position_{0.0, 0.0, 1.0};
   std::string frame_id_{"map"};
   double hold_yaw_rad_ = 0.0;
+  double yaw_max_rate_rad_s_ = 0.6;
+  double yaw_max_acceleration_rad_s2_ = 1.2;
+  double yaw_response_time_s_ = 0.5;
+  double yaw_min_speed_m_s_ = 0.3;
   double acceptance_radius_m_ = 2.5;
   double acceptance_speed_m_s_ = 2.0;
   double speed_override_m_s_ = 0.0;

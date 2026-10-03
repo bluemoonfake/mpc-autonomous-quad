@@ -19,6 +19,11 @@ ROS_DOMAIN_ID ?= 0
 PX4_BUILD_DIR ?= $(PX4_DIR)/build/px4_sitl_default
 PX4_EXPECTED_COMMIT ?= 0b6e4687defb353a34201951809efd3f0040a9ba
 GZ_EXPECTED_VERSION ?= 8.11.0
+GZ_MODEL_OVERLAY := $(CURDIR)/config/gazebo/models
+GZ_PX4_MODELS := $(PX4_DIR)/Tools/simulation/gz/models
+GZ_PX4_WORLDS := $(PX4_DIR)/Tools/simulation/gz/worlds
+GZ_PX4_PLUGINS := $(PX4_BUILD_DIR)/src/modules/simulation/gz_plugins
+GZ_PX4_SERVER_CONFIG := $(PX4_DIR)/src/modules/simulation/gz_bridge/server.config
 
 # Hardware-in-the-loop defaults. HIL_DEVICE may be overridden with a concrete
 # /dev/ttyACM* path; leaving it empty makes the recipe prefer a stable PX4
@@ -82,6 +87,12 @@ TELEMETRY_LOG ?= $(SIM_RUNTIME_DIR)/flight_telemetry.csv
 RECORDER_PID := $(SIM_RUNTIME_DIR)/recorder.pid
 RECORDER_LOG := $(SIM_RUNTIME_DIR)/recorder.log
 SIM_METRICS ?= 1
+QP_REPLAY_OUT ?= /tmp/mpc_controller_solver_qp.json
+QP_REPLAY_SAMPLES ?= 8
+SOLVER_REPLAY_JSON ?= reports/solver_replay_latest.json
+SOLVER_REPLAY_PYTHON ?= $(if $(wildcard $(CURDIR)/.solver-venv/bin/python),$(CURDIR)/.solver-venv/bin/python,python3)
+RECORDER_ARCHIVE_DIR ?= $(CURDIR)/logs
+RECORDER_ENVIRONMENT ?= unknown
 
 
 # The VS Code Snap exports GTK paths pointing at its bundled glibc.  Gazebo's
@@ -124,7 +135,7 @@ endef
 .PHONY: help check check-build check-hil-tools check-hil-firmware-config \
 	check-hil-device hil-check hil-config hil-firmware hil-upload jmavsim \
 	_jmavsim-start hil hil-stop build px4 dds ros external-mode mission-run \
-	gui sim stop status logs record-start record-stop plot
+	gui sim stop status logs record-start record-stop plot dashboard solver-replay
 
 define PX4_START_COMMAND
 stale_cache=$$(find "$(PX4_BUILD_DIR)" -type f -name CMakeCache.txt -print 2>/dev/null | while IFS= read -r cache; do \
@@ -136,7 +147,16 @@ if test -n "$$stale_cache"; then \
 	echo "Recreating only the generated PX4 build directory: $(PX4_BUILD_DIR)"; \
 	rm -rf "$(PX4_BUILD_DIR)"; \
 fi; \
-	cd "$(PX4_DIR)" && exec env PX4_SYS_ID="$(PX4_SYS_ID)" PX4_UXRCE_DDS_PORT="$(DDS_PORT)" PX4_SIM_MODEL_INSTANCE="$(PX4_SIM_MODEL_INSTANCE)" make "$(PX4_TARGET)" "$(PX4_SIM)" < <(exec tail -f /dev/null)
+export GZ_SIM_RESOURCE_PATH="$(GZ_MODEL_OVERLAY):$(GZ_PX4_MODELS):$(GZ_PX4_WORLDS):$${GZ_SIM_RESOURCE_PATH:-}"; \
+export GZ_SIM_SYSTEM_PLUGIN_PATH="$(GZ_PX4_PLUGINS):$${GZ_SIM_SYSTEM_PLUGIN_PATH:-}"; \
+export GZ_SIM_SERVER_CONFIG_PATH="$(GZ_PX4_SERVER_CONFIG)"; \
+gz sim -r -s "$(GZ_PX4_WORLDS)/default.sdf" & \
+for attempt in $$(seq 1 30); do \
+	if gz service -i --service /world/default/scene/info 2>/dev/null | grep -Fq "Service providers"; then break; fi; \
+	sleep 1; \
+done; \
+gz service -i --service /world/default/scene/info 2>/dev/null | grep -Fq "Service providers" || { echo "Gazebo world failed to start"; exit 1; }; \
+	cd "$(PX4_DIR)" && exec env PX4_GZ_STANDALONE=1 PX4_GZ_WORLD=default PX4_GZ_MODELS="$(GZ_MODEL_OVERLAY)" PX4_SYS_ID="$(PX4_SYS_ID)" PX4_UXRCE_DDS_PORT="$(DDS_PORT)" PX4_SIM_MODEL_INSTANCE="$(PX4_SIM_MODEL_INSTANCE)" make "$(PX4_TARGET)" "$(PX4_SIM)" < <(exec tail -f /dev/null)
 endef
 
 define CHECK_DDS_PORT_COMMAND
@@ -165,6 +185,8 @@ help:
 	@echo "make status  - show simulator process status"
 	@echo "make logs    - follow PX4, DDS and ROS logs"
 	@echo "make plot    - export trajectory and torque/thrust plots from latest flight to figure/"
+	@echo "make dashboard LOG=logs/latest_flight.csv [COMPARE=other.csv] - offline interactive report"
+	@echo "make solver-replay - export identical MPC QPs and compare available offline solvers"
 	@echo "make sim registers MPC Controller and PX4 PID (pid_px4 is accepted as a mission-start alias)"
 	@echo "make external-mode - show manual mode-selection instructions"
 	@echo "make mission-start CONTROLLER=mpc|px4_pid MISSION_PATH=/abs/path/mission.json"
@@ -302,6 +324,13 @@ build: check-build
 		--packages-up-to $(ROS_PACKAGE) \
 		--parallel-workers $(ROS_BUILD_PARALLEL_WORKERS) $(ROS_BUILD_ARGS)
 
+solver-replay:
+	@$(MAKE) --no-print-directory build \
+		ROS_BUILD_ARGS="$(ROS_BUILD_ARGS) -DMPC_BUILD_SOLVER_BENCHMARK=ON"
+	@build/mpc_controller/mpc_solver_benchmark --export-qp \
+		"$(QP_REPLAY_OUT)" "$(QP_REPLAY_SAMPLES)"
+	@$(SOLVER_REPLAY_PYTHON) scripts/solver_qp_replay.py "$(QP_REPLAY_OUT)" --json-out "$(SOLVER_REPLAY_JSON)"
+
 px4: check
 	@mkdir -p "$(SIM_RUNTIME_DIR)"
 	@setsid bash -c '$(PX4_START_COMMAND)' \
@@ -385,10 +414,16 @@ sim: check build
 		fi; \
 		echo "PX4 FMU endpoint ready: $(PX4_FMU_READY_TOPIC); settling $(PX4_FMU_SETTLE_SECONDS)s for first sample"; \
 		sleep "$(PX4_FMU_SETTLE_SECONDS)"
-	@setsid bash -c 'exec 9>"$(ROS_LOCK)"; if ! flock -n 9; then echo "Another MPC ROS 2 pipeline already holds $(ROS_LOCK)"; exit 75; fi; echo $$$$ >"$(ROS_PID)"; source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; exec ros2 launch "$(ROS_PACKAGE)" "$(ROS_LAUNCH)" $(ROS_LAUNCH_ARGS)' \
+	@source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; \
+	if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; \
+	python3 scripts/check_px4_mode_readiness.py --phase transport --timeout "$(PX4_DDS_READY_TIMEOUT_SECONDS)"
+	@setsid bash -c 'exec 9>"$(ROS_LOCK)"; if ! flock -n 9; then echo "Another MPC ROS 2 pipeline already holds $(ROS_LOCK)"; exit 75; fi; echo $$$$ >"$(ROS_PID)"; source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; exec ros2 launch "$(ROS_PACKAGE)" "$(ROS_LAUNCH)" $(ROS_LAUNCH_ARGS) use_gazebo_rotor_feedback:=true' \
 		>"$(ROS_LOG)" 2>&1 &
+	@source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; \
+	if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; \
+	python3 scripts/check_px4_mode_readiness.py --phase modes --timeout 30 --ros-log "$(ROS_LOG)"
 	@if test "$(SIM_METRICS)" = "1"; then \
-		setsid bash -c 'source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; exec python3 scripts/recording/record_flight_telemetry.py --output "$(TELEMETRY_LOG)"' \
+		setsid bash -c 'source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; exec python3 scripts/recording/record_flight_telemetry.py --output "$(TELEMETRY_LOG)" --environment sitl --config config/mpc.yaml --config config/uav.yaml --config config/trajectory.yaml --archive-dir "$(RECORDER_ARCHIVE_DIR)"' \
 			>"$(RECORDER_LOG)" 2>&1 & echo $$! >"$(RECORDER_PID)"; \
 		echo "Flight telemetry recorder started; output: $(TELEMETRY_LOG)"; \
 	fi
@@ -403,23 +438,41 @@ sim: check build
 			echo "$$name startup failed; inspect $(SIM_RUNTIME_DIR). Existing processes are left running; use make status."; exit 1; \
 		fi; \
 	done
-	@echo "Simulation processes and Gazebo GUI are running. Start the External Mode when ready."
+	@echo "Simulation processes and both external modes are ready."
 	@echo "Run 'make status' and inspect logs under $(SIM_RUNTIME_DIR)."
 
 stop:
-	@set -u; \
+	@$(MAKE) --no-print-directory record-stop
+	@set -u; stopped_groups=""; stopped_snap_agent=""; \
 	for pid_file in "$(RECORDER_PID)" "$(HIL_PID)" "$(GZ_GUI_PID)" "$(ROS_PID)" "$(DDS_PID)" "$(PX4_PID)"; do \
 		if test -f "$$pid_file"; then \
 			pid=$$(cat "$$pid_file"); \
-			if kill -0 "$$pid" 2>/dev/null; then \
-				echo "Stopping process group $$pid"; kill -TERM -- -"$$pid" 2>/dev/null || kill -TERM "$$pid" 2>/dev/null || true; \
+			if test "$$pid_file" = "$(DDS_PID)" && test -r "/proc/$$pid/attr/current" && \
+				grep -q '^snap.micro-xrce-dds-agent\.' "/proc/$$pid/attr/current"; then \
+				echo "Stopping confined MicroXRCEAgent $$pid"; \
+				printf 'kill -TERM %s\nexit\n' "$$pid" | snap run --shell micro-xrce-dds-agent.micro-xrce-dds-agent >/dev/null 2>&1; \
+				stopped_snap_agent="$$pid"; \
+			elif kill -0 -- -"$$pid" 2>/dev/null; then \
+				echo "Stopping process group $$pid"; kill -TERM -- -"$$pid" 2>/dev/null || true; stopped_groups="$$stopped_groups $$pid"; \
+			elif kill -0 "$$pid" 2>/dev/null; then \
+				echo "Stopping process $$pid"; kill -TERM "$$pid" 2>/dev/null || true; \
 			fi; \
 			rm -f "$$pid_file"; \
 		fi; \
 	done; \
-	pkill -f "px4_sitl" 2>/dev/null || true; \
-	pkill -f "MicroXRCEAgent.*$(DDS_PORT)" 2>/dev/null || true; \
-	pkill -f "gz sim" 2>/dev/null || true; \
+	if test -n "$$stopped_groups$$stopped_snap_agent"; then sleep 2; fi; \
+	if test -n "$$stopped_snap_agent" && kill -0 "$$stopped_snap_agent" 2>/dev/null; then \
+		echo "Force stopping confined MicroXRCEAgent $$stopped_snap_agent"; \
+		printf 'kill -KILL %s\nexit\n' "$$stopped_snap_agent" | snap run --shell micro-xrce-dds-agent.micro-xrce-dds-agent >/dev/null 2>&1; \
+	fi; \
+	if test -n "$$stopped_snap_agent" && kill -0 "$$stopped_snap_agent" 2>/dev/null; then \
+		echo "MicroXRCEAgent $$stopped_snap_agent is still running; DDS port may remain occupied"; exit 1; \
+	fi; \
+	for pid in $$stopped_groups; do \
+		if kill -0 -- -"$$pid" 2>/dev/null; then \
+			echo "Force stopping process group $$pid"; kill -KILL -- -"$$pid" 2>/dev/null || true; \
+		fi; \
+	done; \
 	rm -f "$(SIM_RUNTIME_DIR)"/*.pid "$(SIM_RUNTIME_DIR)"/*.lock
 	@echo "Simulator processes stopped."
 
@@ -442,7 +495,7 @@ record-start: check-build
 	@if test -f "$(RECORDER_PID)" && kill -0 "$$(cat "$(RECORDER_PID)")" 2>/dev/null; then \
 		echo "Flight telemetry recorder already running (pid $$(cat "$(RECORDER_PID)"))."; \
 	else \
-		setsid bash -c 'source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; exec python3 scripts/recording/record_flight_telemetry.py --output "$(TELEMETRY_LOG)"' \
+		setsid bash -c 'source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; if test -n "$(PX4_MSGS_SETUP)" && test -f "$(PX4_MSGS_SETUP)"; then source "$(PX4_MSGS_SETUP)"; fi; if test -f "$(ROS_WORKSPACE_SETUP)"; then source "$(ROS_WORKSPACE_SETUP)"; fi; exec python3 scripts/recording/record_flight_telemetry.py --output "$(TELEMETRY_LOG)" --environment "$(RECORDER_ENVIRONMENT)" --config config/mpc.yaml --config config/uav.yaml --config config/trajectory.yaml --archive-dir "$(RECORDER_ARCHIVE_DIR)"' \
 			>"$(RECORDER_LOG)" 2>&1 & echo $$! >"$(RECORDER_PID)"; \
 		echo "Flight telemetry recorder started; output: $(TELEMETRY_LOG)"; \
 	fi
@@ -452,12 +505,20 @@ record-stop:
 		pid=$$(cat "$(RECORDER_PID)"); \
 		if kill -0 "$$pid" 2>/dev/null; then \
 			echo "Stopping flight telemetry recorder $$pid"; kill -TERM "$$pid" 2>/dev/null || true; \
+			for attempt in $$(seq 1 200); do \
+				if ! kill -0 "$$pid" 2>/dev/null; then break; fi; \
+				sleep 0.2; \
+			done; \
+			if kill -0 "$$pid" 2>/dev/null; then echo "Recorder still finalizing; PID retained. Retry record-stop."; exit 1; fi; \
 		fi; \
 		rm -f "$(RECORDER_PID)"; \
 	fi
 
 plot:
-	@python3 scripts/plot_trajectory_tracking.py $(LOG)
+	@python3 scripts/plot_trajectory_tracking.py $(if $(strip $(LOG)),"$(LOG)",)
+
+dashboard:
+	@python3 scripts/performance_dashboard.py "$(if $(strip $(LOG)),$(LOG),logs/latest_flight.csv)" $(if $(strip $(COMPARE)),--compare "$(COMPARE)",)
 
 
 PID_LOG ?= $(firstword $(wildcard /home/ubuntu/Dev/PX4_tracker/PX4-Autopilot/build/px4_sitl_default/rootfs/log/*/*_pid*.ulg /tmp/pid_flight.ulg))
@@ -475,7 +536,11 @@ mission-start:
 	  *) echo "Unsupported CONTROLLER: $(CONTROLLER)"; exit 2 ;; \
 	esac; \
 	if test -n "$(MISSION_PATH)"; then path="$$(realpath -m -- "$(MISSION_PATH)")"; else path=""; fi; \
-	ros2 run mpc_controller reference_generator_node --mission-start "$(CONTROLLER_CANONICAL)" "$$path"
+	ros2 run mpc_controller reference_generator_node --mission-start "$(CONTROLLER_CANONICAL)" "$$path"; rc=$$?; \
+	if test "$$rc" -eq 0 && test -f "$$path"; then \
+	  mkdir -p "$(SIM_RUNTIME_DIR)"; \
+	  printf '%s\t%s\t%s\t%s\n' "$$(date -u +%Y%m%dT%H%M%SZ)" "$(CONTROLLER_CANONICAL)" "$$path" "$$(sha256sum "$$path" | cut -d' ' -f1)" >> "$(SIM_RUNTIME_DIR)/mission_events.tsv"; \
+	fi; exit "$$rc"
 
 arm:
 	@source "$(ROS_SETUP)"; export ROS_DOMAIN_ID="$(ROS_DOMAIN_ID)"; \

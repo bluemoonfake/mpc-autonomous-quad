@@ -1,18 +1,35 @@
 std_msgs/Header header
 uint64 trajectory_id
 uint64 sequence
+uint64 measured_position_timestamp_sample_us
+uint64 measured_state_publish_timestamp_ns
 
 # Current feedback state used as x0=[p,v,a] by HPIPM.
 # Acceleration is taken directly from the admitted vehicle-state message.
 float64[3] measured_position
 float64[3] measured_velocity
 float64[3] measured_acceleration
+# Reference at the control-cycle timestamp; x0 is fixed, not a QP target.
+float64[3] current_reference_position
+float64[3] current_reference_velocity
+float64[3] current_reference_acceleration
+# Reference sampled at the measured PX4 position sample time when the PX4
+# timestamp is synchronized with the ROS clock and falls inside the trajectory.
+bool tracking_reference_valid
+float64 tracking_reference_timestamp_seconds
+# Origin of the rolling reference actually used (may precede the latest header).
+float64 tracking_reference_origin_timestamp_seconds
+float64[3] tracking_reference_position
+float64[3] tracking_reference_velocity
+float64[3] tracking_reference_acceleration
+# Offset from current reference to the first predicted reference, in seconds.
+float64 first_reference_offset_seconds
 # First reference point on the solver grid.
 float64[3] sampled_reference_position
 float64[3] sampled_reference_velocity
 float64[3] sampled_reference_acceleration
 
-# Optimizer input u0 for X/Y/Z.
+# Downstream acceleration command for X/Y/Z (optimizer u0 itself is jerk).
 float64[3] control_input
 # First predicted physical acceleration state a[k+1]. Diagnostic only.
 float64[3] first_predicted_acceleration

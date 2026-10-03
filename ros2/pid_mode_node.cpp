@@ -141,7 +141,13 @@ int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   int result = 0;
   try {
-    rclcpp::spin(std::make_shared<px4_ros2::NodeWithMode<PidFlightMode>>("pid_mode_node"));
+    auto node = std::make_shared<px4_ros2::NodeWithMode<PidFlightMode>>("pid_mode_node");
+    RCLCPP_INFO(
+      node->get_logger(),
+      "PX4 PID registered with PX4: mode_id=%u",
+      static_cast<unsigned>(node->getMode().id())
+    );
+    rclcpp::spin(node);
   } catch (const std::exception &e) {
     RCLCPP_ERROR(rclcpp::get_logger("pid_mode_node"), "%s", e.what());
     result = 1;

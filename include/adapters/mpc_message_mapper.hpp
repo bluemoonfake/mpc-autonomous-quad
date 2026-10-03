@@ -53,7 +53,10 @@ struct MpcOutputContext final {
   std::uint64_t trajectory_id;
   std::uint64_t sequence;
   const translational::MeasuredState &measured;
+  const translational::ReferencePoint &current_reference;
   const translational::ReferencePoint &sampled_reference;
+  std::uint64_t measured_position_timestamp_sample_us;
+  std::uint64_t measured_state_publish_timestamp_ns;
   const application::ControlOutput &control;
 };
 
@@ -68,9 +71,16 @@ inline mpc_controller::msg::MpcTranslationalOutput toMpcOutputMessage(
   output.header = context.header;
   output.trajectory_id = context.trajectory_id;
   output.sequence = context.sequence;
+  output.measured_position_timestamp_sample_us = context.measured_position_timestamp_sample_us;
+  output.measured_state_publish_timestamp_ns = context.measured_state_publish_timestamp_ns;
   output.measured_position = context.measured.position;
   output.measured_velocity = context.measured.velocity;
   output.measured_acceleration = context.measured.acceleration;
+  output.current_reference_position = context.current_reference.position;
+  output.current_reference_velocity = context.current_reference.velocity;
+  output.current_reference_acceleration = context.current_reference.acceleration;
+  output.first_reference_offset_seconds =
+    context.sampled_reference.time_from_start - context.current_reference.time_from_start;
   output.sampled_reference_position = context.sampled_reference.position;
   output.sampled_reference_velocity = context.sampled_reference.velocity;
   output.sampled_reference_acceleration = context.sampled_reference.acceleration;

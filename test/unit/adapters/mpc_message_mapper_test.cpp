@@ -44,22 +44,29 @@ TEST(MpcMessageMapper, MapsSolverDiagnosticsAndPredictionToRosMessage) {
   mpc_controller::translational::MeasuredState measured;
   measured.position = {1.0, 2.0, 3.0};
   mpc_controller::translational::ReferencePoint reference;
+  mpc_controller::translational::ReferencePoint current_reference;
+  current_reference.position = {2.0, 3.0, 4.0};
+  current_reference.time_from_start = 0.5;
   reference.position = {4.0, 5.0, 6.0};
+  reference.time_from_start = 0.7;
   mpc_controller::application::ControlOutput control;
   control.result.valid = true;
   control.result.solve_time_seconds = 0.003;
   control.result.coupled.prediction[0] << 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0;
   control.command = {0.1, 0.2, 0.3};
 
-  const auto output =
-    mpc_controller::ros_adapter::toMpcOutputMessage({header, 9U, 10U, measured, reference, control}
-    );
+  const auto output = mpc_controller::ros_adapter::toMpcOutputMessage(
+    {header, 9U, 10U, measured, current_reference, reference, 123U, 456U, control}
+  );
 
   EXPECT_EQ(output.header.frame_id, "map");
   EXPECT_EQ(output.trajectory_id, 9U);
   EXPECT_EQ(output.sequence, 10U);
   EXPECT_EQ(output.measured_position, (std::array<double, 3>{1.0, 2.0, 3.0}));
   EXPECT_EQ(output.sampled_reference_position, (std::array<double, 3>{4.0, 5.0, 6.0}));
+  EXPECT_EQ(output.current_reference_position, (std::array<double, 3>{2.0, 3.0, 4.0}));
+  EXPECT_NEAR(output.first_reference_offset_seconds, 0.2, 1.0e-12);
+  EXPECT_EQ(output.measured_position_timestamp_sample_us, 123U);
   EXPECT_EQ(output.control_input, (std::array<double, 3>{0.1, 0.2, 0.3}));
   EXPECT_DOUBLE_EQ(output.solve_time_seconds, 0.003);
   EXPECT_TRUE(output.valid);

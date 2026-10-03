@@ -6,8 +6,30 @@ vehicle_state_bridge_node:
 
 mpc_controller_node:
   ros__parameters:
-    # UAV and PX4 force/attitude envelope.
+    # gz_x500 operating envelope. Collective limits match normalized thrust
+    # 0.25..0.95 via C = thrust_norm * (4*b*omega_max^2) / mass, rounded inward.
     max_measured_acceleration_z_m_s2: 5.0
-    min_collective_specific_force_m_s2: 1.0
-    max_collective_specific_force_m_s2: 16.0
+    min_collective_specific_force_m_s2: 4.142
+    max_collective_specific_force_m_s2: 15.736
     max_tilt: 0.785398
+    # Gazebo joint velocity is scaled by 1/20 in the simulator motor model.
+    vehicle_mass_kg: 2.0643076923076924
+    rotor_thrust_coefficient: 8.54858e-6
+    rotor_velocity_slowdown: 20.0
+    rotor_max_speed_rad_s: 1000.0
+    rotor_joint_state_timeout_seconds: 0.10
+    rotor_state_skew_seconds: 0.05
+    disturbance_filter_tau_seconds: 0.5
+    max_disturbance_xy_m_s2: 3.0
+    max_disturbance_attitude_rate_rad_s: 0.5
+
+px4_attitude_mode_node:
+  ros__parameters:
+    # PX4_17/PX4-Autopilot, revision 0b6e4687, Tools/simulation/gz/models:
+    # x500_base/model.sdf mass = 2.0 + 4*0.016076923076923075 kg.
+    # rotorVelocitySlowdownSim=20 only scales the simulated joint speed.
+    vehicle_mass_kg: 2.0643076923076924
+    rotor_thrust_coefficient: 8.54858e-6  # N / (rad/s)^2
+    rotor_max_speed_rad_s: 1000.0
+    min_normalized_thrust: 0.25
+    max_normalized_thrust: 0.95

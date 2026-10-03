@@ -12,7 +12,8 @@
 namespace mpc_controller::force_attitude {
 
 using Vector3 = Eigen::Vector3d;
-using Matrix3 = Eigen::Matrix3d;
+
+inline constexpr double kMinMeasuredTiltCosine = 0.5;
 
 struct Parameters {
   double gravity_m_s2 = 9.80665;
@@ -20,9 +21,9 @@ struct Parameters {
 };
 
 struct Input {
-  // Translational MPC command and requested ENU heading are sufficient to
-  // construct the desired rotation; measured attitude belongs to SO(3).
+  // Acceleration and yaw use ENU; the measured quaternion maps body FLU to ENU.
   Vector3 desired_acceleration_m_s2{};
+  Eigen::Quaterniond measured_body_to_world{Eigen::Quaterniond::Identity()};
   double desired_yaw_rad = 0.0;
   bool valid = false;
 };
@@ -77,31 +78,20 @@ inline bool finite(const Vector3 &value) noexcept {
   return value.allFinite();
 }
 
-inline bool finite(const Matrix3 &value) noexcept {
-  return value.allFinite();
-}
-
 inline bool validParameters(const Parameters &parameters) noexcept {
   return std::isfinite(parameters.gravity_m_s2) && parameters.gravity_m_s2 > 0.0 &&
          std::isfinite(parameters.max_tilt_rad) && parameters.max_tilt_rad > 0.0 &&
          parameters.max_tilt_rad <= 0.5 * M_PI;
 }
 
-inline std::optional<Vector3> desiredSpecificForce(
-  const Parameters &parameters, const Vector3 &desired_acceleration
+inline double compensatedCollectiveSpecificForce(
+  const Parameters &parameters, const Input &input
 ) noexcept {
-  if (!validParameters(parameters) || !finite(desired_acceleration)) {
-    return std::nullopt;
-  }
-
-  // ENU gravity is [0, 0, -g]. The rotor force required to produce a_des is:
-  // f_des / m = a_des - gravity = a_des + [0, 0, g].
-  const Vector3 gravity_world(0.0, 0.0, -parameters.gravity_m_s2);
-  const Vector3 force = desired_acceleration - gravity_world;
-  if (!finite(force) || force.norm() < 1.0e-9 || force.z() <= 1.0e-9) {
-    return std::nullopt;
-  }
-  return force;
+  // R(2,2)=cos(roll_measured)*cos(pitch_measured); mass cancels in T/m.
+  const double measured_tilt_cosine =
+    input.measured_body_to_world.normalized().toRotationMatrix()(2, 2);
+  return (parameters.gravity_m_s2 + input.desired_acceleration_m_s2.z()) /
+         std::max(measured_tilt_cosine, kMinMeasuredTiltCosine);
 }
 
 inline std::optional<Vector3> sanitizeDesiredSpecificForce(
@@ -115,7 +105,7 @@ inline std::optional<Vector3> sanitizeDesiredSpecificForce(
   if (!std::isfinite(norm) || norm < 1.0e-9 || force_world.z() <= 1.0e-9) {
     return std::nullopt;
   }
-  // Desired body-Z is b3=F_d/||F_d||. Its angle to ENU +Z is the vehicle tilt.
+  // Check total commanded tilt, rather than limiting roll and pitch separately.
   const Vector3 normalized = force_world / norm;
   tilt_angle_rad = std::acos(std::clamp(normalized.z(), -1.0, 1.0));
   if (!std::isfinite(tilt_angle_rad) || tilt_angle_rad > max_tilt_rad + 1.0e-9) {
@@ -124,32 +114,26 @@ inline std::optional<Vector3> sanitizeDesiredSpecificForce(
   return normalized;
 }
 
-inline std::optional<Matrix3> so3Transform(
-  const Vector3 &body_z_world, double desired_yaw_rad
+inline std::optional<Eigen::Quaterniond> eulerAttitude(
+  const Vector3 &desired_acceleration, double collective_specific_force, double desired_yaw_rad
 ) noexcept {
-  if (!finite(body_z_world) || !std::isfinite(desired_yaw_rad) || body_z_world.norm() < 1.0e-9) {
+  // A positive upward thrust component requires horizontal acceleration < T/m.
+  if (!(desired_acceleration.head<2>().norm() < collective_specific_force)) {
     return std::nullopt;
   }
-
-  // Complete R_d=[b1 b2 b3] from desired thrust direction and yaw heading:
-  // b2=normalize(b3 x heading), b1=b2 x b3.
-  const Vector3 b3 = body_z_world.normalized();
-  const Vector3 heading(std::cos(desired_yaw_rad), std::sin(desired_yaw_rad), 0.0);
-  Vector3 b2 = b3.cross(heading);
-  if (!finite(b2) || b2.norm() < 1.0e-9) {
-    return std::nullopt;
-  }
-  b2.normalize();
-  const Vector3 b1 = b2.cross(b3);
-  if (!finite(b1) || b1.norm() < 1.0e-9) {
-    return std::nullopt;
-  }
-
-  Matrix3 rotation;
-  rotation.col(0) = b1.normalized();
-  rotation.col(1) = b2;
-  rotation.col(2) = b3;
-  return rotation;
+  const double sin_yaw = std::sin(desired_yaw_rad);
+  const double cos_yaw = std::cos(desired_yaw_rad);
+  const double sin_roll =
+    (desired_acceleration.x() * sin_yaw - desired_acceleration.y() * cos_yaw) /
+    collective_specific_force;
+  const double roll = std::asin(std::clamp(sin_roll, -1.0, 1.0));
+  const double sin_pitch =
+    (desired_acceleration.x() * cos_yaw + desired_acceleration.y() * sin_yaw) /
+    (collective_specific_force * std::cos(roll));
+  const double pitch = std::asin(std::clamp(sin_pitch, -1.0, 1.0));
+  return (Eigen::AngleAxisd(desired_yaw_rad, Vector3::UnitZ()) *
+          Eigen::AngleAxisd(pitch, Vector3::UnitY()) * Eigen::AngleAxisd(roll, Vector3::UnitX()))
+    .normalized();
 }
 
 inline Output compute(const Parameters &parameters, const Input &input) noexcept {
@@ -159,48 +143,46 @@ inline Output compute(const Parameters &parameters, const Input &input) noexcept
     output.failure_reason = FailureReason::invalid_parameters;
     return output;
   }
-  if (!finite(input.desired_acceleration_m_s2) || !std::isfinite(input.desired_yaw_rad)) {
+  const double measured_attitude_norm = input.measured_body_to_world.norm();
+  if (!finite(input.desired_acceleration_m_s2) || !std::isfinite(input.desired_yaw_rad) ||
+      !input.measured_body_to_world.coeffs().allFinite() ||
+      !std::isfinite(measured_attitude_norm)) {
     output.failure_reason = FailureReason::non_finite_input;
     return output;
   }
-  if (!input.valid) {
+  if (!input.valid || measured_attitude_norm < 1.0e-9) {
     output.failure_reason = FailureReason::invalid_input;
     return output;
   }
 
-  const auto force = desiredSpecificForce(parameters, output.desired_acceleration_m_s2);
-  if (!force) {
+  output.desired_collective_specific_force_m_s2 =
+    compensatedCollectiveSpecificForce(parameters, input);
+  if (!std::isfinite(output.desired_collective_specific_force_m_s2) ||
+      output.desired_collective_specific_force_m_s2 <= 1.0e-9) {
     output.failure_reason = FailureReason::degenerate_force;
     return output;
   }
-  output.desired_specific_force_world_m_s2 = *force;
-  const auto body_z =
-    sanitizeDesiredSpecificForce(*force, parameters.max_tilt_rad, output.tilt_angle_rad);
-  if (!body_z) {
+  const auto desired_attitude = eulerAttitude(
+    input.desired_acceleration_m_s2,
+    output.desired_collective_specific_force_m_s2,
+    input.desired_yaw_rad
+  );
+  if (!desired_attitude) {
     output.failure_reason = FailureReason::tilt_limit;
     return output;
   }
-  const auto desired_rotation = so3Transform(*body_z, input.desired_yaw_rad);
-  if (!desired_rotation) {
-    output.failure_reason = FailureReason::degenerate_heading_basis;
-    return output;
-  }
-  if (!finite(*desired_rotation)) {
+  output.desired_body_to_world = *desired_attitude;
+  if (!output.desired_body_to_world.coeffs().allFinite()) {
     output.failure_reason = FailureReason::invalid_rotation;
     return output;
   }
-  output.desired_body_to_world = Eigen::Quaterniond(*desired_rotation).normalized();
-
-  // q_d aligns body Z with the desired force, so collective magnitude is the
-  // invariant norm. The adapter maps it with the active PX4 HTE calibration.
-  output.desired_collective_specific_force_m_s2 = force->norm();
-  if (!std::isfinite(output.desired_collective_specific_force_m_s2)) {
-    output.failure_reason = FailureReason::non_finite_output;
-    return output;
-  }
-
-  if (!finite(output.desired_specific_force_world_m_s2)) {
-    output.failure_reason = FailureReason::non_finite_output;
+  // Report the force represented by the actual attitude/collective command.
+  output.desired_specific_force_world_m_s2 = output.desired_collective_specific_force_m_s2 *
+                                             output.desired_body_to_world.toRotationMatrix().col(2);
+  if (!sanitizeDesiredSpecificForce(
+        output.desired_specific_force_world_m_s2, parameters.max_tilt_rad, output.tilt_angle_rad
+      )) {
+    output.failure_reason = FailureReason::tilt_limit;
     return output;
   }
 
@@ -213,34 +195,47 @@ inline Output compute(const Parameters &parameters, const Input &input) noexcept
 
 namespace mpc_controller::px4_thrust {
 
-inline constexpr double kNormalizedLimit = 1.0;
+inline constexpr double kRotorCount = 4.0;
 
-// Linear force-to-PX4 mapping around hover. A fresh PX4 HTE updates hover_thrust.
+// Rotor model: total thrust [N] = 4 * b * omega^2, with omega in rad/s.
 struct Mapping {
-  double gravity_mps2 = 9.80665;
-  double hover_thrust_normalized = 0.60;
+  double vehicle_mass_kg = 1.535;
+  double rotor_thrust_coefficient = 1.88e-4;  // N / (rad/s)^2
+  double rotor_max_speed_rad_s = 189.0;
+  double min_normalized_thrust = 0.25;
+  double max_normalized_thrust = 0.95;
 };
 
-inline bool valid(const Mapping &mapping) noexcept {
-  return std::isfinite(mapping.gravity_mps2) && mapping.gravity_mps2 > 0.0 &&
-         std::isfinite(mapping.hover_thrust_normalized) && mapping.hover_thrust_normalized > 0.0 &&
-         mapping.hover_thrust_normalized <= kNormalizedLimit;
+inline double maximumThrustN(const Mapping &mapping) noexcept {
+  return kRotorCount * mapping.rotor_thrust_coefficient * mapping.rotor_max_speed_rad_s *
+         mapping.rotor_max_speed_rad_s;
 }
 
+inline bool valid(const Mapping &mapping) noexcept {
+  return std::isfinite(mapping.vehicle_mass_kg) && mapping.vehicle_mass_kg > 0.0 &&
+         std::isfinite(mapping.rotor_thrust_coefficient) &&
+         mapping.rotor_thrust_coefficient > 0.0 && std::isfinite(mapping.rotor_max_speed_rad_s) &&
+         mapping.rotor_max_speed_rad_s > 0.0 && std::isfinite(maximumThrustN(mapping)) &&
+         maximumThrustN(mapping) > 0.0 && std::isfinite(mapping.min_normalized_thrust) &&
+         mapping.min_normalized_thrust >= 0.0 && std::isfinite(mapping.max_normalized_thrust) &&
+         mapping.max_normalized_thrust > 0.0 && mapping.max_normalized_thrust <= 1.0 &&
+         mapping.min_normalized_thrust <= mapping.max_normalized_thrust;
+}
+
+// Convert positive collective T/m [m/s^2] to clamped, negative body-FRD Z thrust.
 inline std::optional<double> specificForceToBodyFrdZ(
   double specific_force_m_s2, const Mapping &mapping
 ) noexcept {
   if (!valid(mapping) || !std::isfinite(specific_force_m_s2) || specific_force_m_s2 < 0.0) {
     return std::nullopt;
   }
-  // Linearized HTE mapping: thrust_FRD,z=-h*||F_d/m||/g, where h is PX4's
-  // current normalized hover-thrust estimate.
-  const double maximum_specific_force = mapping.gravity_mps2 / mapping.hover_thrust_normalized;
-  if (!std::isfinite(maximum_specific_force) || specific_force_m_s2 > maximum_specific_force) {
+  const double thrust_n = mapping.vehicle_mass_kg * specific_force_m_s2;
+  if (!std::isfinite(thrust_n)) {
     return std::nullopt;
   }
-  // Positive FLU collective force becomes negative body-FRD Z thrust.
-  return -mapping.hover_thrust_normalized * specific_force_m_s2 / mapping.gravity_mps2;
+  return -std::clamp(
+    thrust_n / maximumThrustN(mapping), mapping.min_normalized_thrust, mapping.max_normalized_thrust
+  );
 }
 
 }  // namespace mpc_controller::px4_thrust

@@ -30,6 +30,8 @@ public:
     double max_jerk_z_m_s3 = 4.0;
   };
 
+  // Plan in seconds and SI units: jerk-limited straight-line cruise for rest-to-rest
+  // states, otherwise a quintic matching the supplied boundary derivatives.
   static std::optional<TrajectoryCurve> create(
     const State &start, const State &end, double initial_duration_seconds, const Limits &limits
   ) noexcept;
@@ -42,6 +44,11 @@ public:
 
 private:
   using Coefficients = std::array<std::array<double, 3>, 6>;
+  struct CruiseProfile {
+    std::array<double, 3> direction{};
+    std::array<double, 7> phase_seconds{};
+    double jerk_m_s3 = 0.0;
+  };
 
   TrajectoryCurve(
     State start, State end, double duration_seconds, Coefficients coefficients, Limits limits
@@ -55,6 +62,10 @@ private:
   static TrajectoryCurve make(
     const State &start, const State &end, double duration_seconds, const Limits &limits
   ) noexcept;
+  static std::optional<TrajectoryCurve> makeRestToRest(
+    const State &start, const State &end, double minimum_duration_seconds, const Limits &limits
+  ) noexcept;
+  Sample sampleCruiseProfile(double elapsed_seconds) const noexcept;
   double derivativeBound(std::size_t axis, std::size_t derivative_order) const noexcept;
 
   State start_;
@@ -62,6 +73,7 @@ private:
   double duration_seconds_ = 0.0;
   Coefficients coefficients_{};
   Limits limits_;
+  CruiseProfile cruise_profile_;
 };
 
 namespace trajectory_detail {
@@ -86,6 +98,50 @@ inline bool validLimits(const TrajectoryCurve::Limits &limits) noexcept {
          positiveFinite(limits.max_acceleration_xy_m_s2) &&
          positiveFinite(limits.max_acceleration_z_m_s2) &&
          positiveFinite(limits.max_jerk_xy_m_s3) && positiveFinite(limits.max_jerk_z_m_s3);
+}
+
+inline bool atRest(const TrajectoryCurve::State &state) noexcept {
+  return state.velocity == std::array<double, 3>{} && state.acceleration == std::array<double, 3>{};
+}
+
+inline double pathLimit(double horizontal, double vertical, double max_xy, double max_z) noexcept {
+  if (horizontal == 0.0) {
+    return max_z / vertical;
+  }
+  if (vertical == 0.0) {
+    return max_xy / horizontal;
+  }
+  return std::min(max_xy / horizontal, max_z / vertical);
+}
+
+// Symmetric seven-phase S-curve: +jerk, constant acceleration, -jerk,
+// cruise, -jerk, constant deceleration, +jerk. Zero-length phases are allowed.
+inline std::array<double, 7> cruisePhaseTimes(
+  double distance_m, double speed_m_s, double acceleration_m_s2, double jerk_m_s3
+) noexcept {
+  double jerk_time = std::min(acceleration_m_s2 / jerk_m_s3, std::sqrt(speed_m_s / jerk_m_s3));
+  double acceleration_time = std::max(0.0, speed_m_s / acceleration_m_s2 - jerk_time);
+  const double ramp_time = 2.0 * jerk_time + acceleration_time;
+  double cruise_time = std::max(0.0, distance_m / speed_m_s - ramp_time);
+  if (distance_m < speed_m_s * ramp_time) {
+    const double full_acceleration_distance =
+      2.0 * acceleration_m_s2 * std::pow(acceleration_m_s2 / jerk_m_s3, 2);
+    if (distance_m < full_acceleration_distance) {
+      jerk_time = std::cbrt(distance_m / (2.0 * jerk_m_s3));
+      acceleration_time = 0.0;
+    } else {
+      jerk_time = acceleration_m_s2 / jerk_m_s3;
+      acceleration_time = std::max(
+        0.0,
+        0.5 * (std::sqrt(jerk_time * jerk_time + 4.0 * distance_m / acceleration_m_s2) -
+               3.0 * jerk_time)
+      );
+    }
+    cruise_time = 0.0;
+  }
+  return {
+    jerk_time, acceleration_time, jerk_time, cruise_time, jerk_time, acceleration_time, jerk_time
+  };
 }
 
 using Polynomial = std::array<double, 6>;
@@ -200,6 +256,11 @@ inline std::optional<TrajectoryCurve> TrajectoryCurve::create(
   }
 
   double duration = std::max(initial_duration_seconds, 0.05);
+  if (trajectory_detail::atRest(start) && trajectory_detail::atRest(end)) {
+    if (auto curve = makeRestToRest(start, end, duration, limits)) {
+      return curve;
+    }
+  }
   for (std::size_t attempt = 0; attempt < 160U; ++attempt) {
     auto curve = make(start, end, duration, limits);
     if (curve.withinLimits()) {
@@ -211,6 +272,52 @@ inline std::optional<TrajectoryCurve> TrajectoryCurve::create(
     }
   }
   return std::nullopt;
+}
+
+inline std::optional<TrajectoryCurve> TrajectoryCurve::makeRestToRest(
+  const State &start, const State &end, double minimum_duration_seconds, const Limits &limits
+) noexcept {
+  CruiseProfile profile;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    profile.direction[axis] = end.position[axis] - start.position[axis];
+  }
+  const double distance =
+    std::hypot(profile.direction[0], profile.direction[1], profile.direction[2]);
+  if (!std::isfinite(distance) || distance <= 1e-9) {
+    return std::nullopt;
+  }
+  for (double &component : profile.direction) {
+    component /= distance;
+  }
+  const double horizontal = std::hypot(profile.direction[0], profile.direction[1]);
+  const double vertical = std::abs(profile.direction[2]);
+  const double speed = trajectory_detail::pathLimit(
+    horizontal, vertical, limits.max_speed_xy_m_s, limits.max_speed_z_m_s
+  );
+  const double acceleration = trajectory_detail::pathLimit(
+    horizontal, vertical, limits.max_acceleration_xy_m_s2, limits.max_acceleration_z_m_s2
+  );
+  profile.jerk_m_s3 = trajectory_detail::pathLimit(
+    horizontal, vertical, limits.max_jerk_xy_m_s3, limits.max_jerk_z_m_s3
+  );
+  profile.phase_seconds =
+    trajectory_detail::cruisePhaseTimes(distance, speed, acceleration, profile.jerk_m_s3);
+  double duration = 0.0;
+  for (const double phase : profile.phase_seconds) {
+    duration += phase;
+  }
+  const double time_scale = std::max(1.0, minimum_duration_seconds / duration);
+  for (double &phase : profile.phase_seconds) {
+    phase *= time_scale;
+  }
+  profile.jerk_m_s3 /= time_scale * time_scale * time_scale;
+  if (!trajectory_detail::positiveFinite(duration * time_scale) ||
+      !trajectory_detail::positiveFinite(profile.jerk_m_s3)) {
+    return std::nullopt;
+  }
+  TrajectoryCurve curve(start, end, duration * time_scale, {}, limits);
+  curve.cruise_profile_ = profile;
+  return curve.withinLimits() ? std::optional<TrajectoryCurve>(curve) : std::nullopt;
 }
 
 inline TrajectoryCurve TrajectoryCurve::make(
@@ -255,6 +362,9 @@ inline TrajectoryCurve::Sample TrajectoryCurve::sample(double elapsed_seconds) c
     static_cast<State &>(output) = end_;
     return output;
   }
+  if (cruise_profile_.jerk_m_s3 > 0.0) {
+    return sampleCruiseProfile(elapsed_seconds);
+  }
 
   Sample output;
   const double t = elapsed_seconds;
@@ -273,10 +383,46 @@ inline TrajectoryCurve::Sample TrajectoryCurve::sample(double elapsed_seconds) c
   return output;
 }
 
+inline TrajectoryCurve::Sample TrajectoryCurve::sampleCruiseProfile(double elapsed_seconds
+) const noexcept {
+  constexpr std::array<double, 7> kJerkSigns{1.0, 0.0, -1.0, 0.0, -1.0, 0.0, 1.0};
+  double position = 0.0;
+  double velocity = 0.0;
+  double acceleration = 0.0;
+  double jerk = 0.0;
+  for (std::size_t phase = 0; phase < kJerkSigns.size(); ++phase) {
+    const double dt = std::min(elapsed_seconds, cruise_profile_.phase_seconds[phase]);
+    jerk = kJerkSigns[phase] * cruise_profile_.jerk_m_s3;
+    position += dt * (velocity + dt * (0.5 * acceleration + dt * jerk / 6.0));
+    velocity += dt * (acceleration + 0.5 * dt * jerk);
+    acceleration += dt * jerk;
+    elapsed_seconds -= dt;
+    if (elapsed_seconds <= 0.0) {
+      break;
+    }
+  }
+  Sample output;
+  for (std::size_t axis = 0; axis < 3U; ++axis) {
+    const double direction = cruise_profile_.direction[axis];
+    output.position[axis] = start_.position[axis] + direction * position;
+    output.velocity[axis] = direction * velocity;
+    output.acceleration[axis] = direction * acceleration;
+    output.jerk[axis] = direction * jerk;
+  }
+  return output;
+}
+
 inline double TrajectoryCurve::derivativeBound(std::size_t axis, std::size_t derivative_order)
   const noexcept {
   if (axis >= 3U || derivative_order == 0U || derivative_order > 3U) {
     return 0.0;
+  }
+  if (cruise_profile_.jerk_m_s3 > 0.0) {
+    const double acceleration = cruise_profile_.jerk_m_s3 * cruise_profile_.phase_seconds[0];
+    const double speed =
+      acceleration * (cruise_profile_.phase_seconds[0] + cruise_profile_.phase_seconds[1]);
+    const std::array<double, 3> bounds{speed, acceleration, cruise_profile_.jerk_m_s3};
+    return std::abs(cruise_profile_.direction[axis]) * bounds[derivative_order - 1U];
   }
 
   trajectory_detail::Polynomial derivative{};

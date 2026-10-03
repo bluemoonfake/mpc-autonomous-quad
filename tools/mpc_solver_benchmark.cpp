@@ -3,11 +3,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "mpc/hpipm_solver.hpp"
 
@@ -236,6 +239,128 @@ void printStats(const std::string &name, const std::vector<Sample> &samples) {
             << '\n';
 }
 
+nlohmann::json stageToJson(const mpc_controller::coupled_mpc::QpStageData &stage) {
+  return {
+    {"A", stage.A},
+    {"B", stage.B},
+    {"b", stage.b},
+    {"Q", stage.Q},
+    {"S", stage.S},
+    {"R", stage.R},
+    {"q", stage.q},
+    {"r", stage.r},
+    {"C", stage.C},
+    {"D", stage.D},
+    {"lower", stage.lower},
+    {"upper", stage.upper},
+    {"lower_mask", stage.lower_mask},
+    {"upper_mask", stage.upper_mask},
+    {"state_lower", stage.state_lower}
+  };
+}
+
+int exportQp(
+  const std::string &path, int count, const Configuration &base_config, const Limits &limits
+) {
+  if (count <= 0 || count > 10000) {
+    std::cerr << "sample count must be between 1 and 10000\n";
+    return 2;
+  }
+  Configuration config = base_config;
+  config.absolute_tolerance = 1.0e-5;
+  config.relative_tolerance = 1.0e-5;
+  Solver solver(config);
+  if (!solver.configured())
+    return 2;
+  nlohmann::json output = {
+    {"format", "mpc-av-ocp-qp-v1"},
+    {"state_dimension", mpc_controller::coupled_mpc::kOcpStateDimension},
+    {"input_dimension", mpc_controller::coupled_mpc::kInputDimension},
+    {"horizon", mpc_controller::coupled_mpc::kHorizonLength},
+    {"rows_per_stage", mpc_controller::coupled_mpc::kFullConstraintRowsPerStage},
+    {"absolute_tolerance", config.absolute_tolerance},
+    {"relative_tolerance", config.relative_tolerance},
+    {"samples", nlohmann::json::array()}
+  };
+  for (int scenario = 0; scenario < 4; ++scenario) {
+    solver.reset();
+    const bool cold = scenario == 3;
+    const bool aggressive = scenario >= 2;
+    const bool moving = scenario != 0;
+    const char *name = scenario == 0   ? "warm_hover"
+                       : scenario == 1 ? "warm_moving_reference"
+                       : scenario == 2 ? "warm_aggressive_active_bounds"
+                                       : "cold_start";
+    Input last_control = Input::Zero();
+    for (int index = 0; index < count; ++index) {
+      if (cold)
+        solver.reset();
+      const State initial = State::Zero();
+      const Reference reference = makeReference(moving ? 0.0005 * index : 0.0, aggressive);
+      std::vector<mpc_controller::coupled_mpc::QpStageData> stages;
+      if (!mpc_controller::coupled_mpc::buildBenchmarkQp(
+            config, initial, reference, last_control, limits, stages
+          )) {
+        std::cerr << "QP construction failed for " << name << " sample " << index << '\n';
+        return 2;
+      }
+      const auto result = solver.solve(
+        initial, reference, last_control, limits, Clock::now() + std::chrono::seconds(1)
+      );
+      std::vector<double> hpipm_primal;
+      if (result.valid) {
+        hpipm_primal.reserve(mpc_controller::coupled_mpc::kOcpStageVariableCount);
+        hpipm_primal.insert(hpipm_primal.end(), initial.data(), initial.data() + initial.size());
+        hpipm_primal.insert(
+          hpipm_primal.end(), last_control.data(), last_control.data() + last_control.size()
+        );
+        const auto controls = reconstructControls(initial, result, config);
+        for (std::size_t step = 0; step < controls.size(); ++step) {
+          hpipm_primal.insert(
+            hpipm_primal.end(),
+            result.prediction[step].data(),
+            result.prediction[step].data() + result.prediction[step].size()
+          );
+          hpipm_primal.insert(
+            hpipm_primal.end(), controls[step].data(), controls[step].data() + controls[step].size()
+          );
+        }
+        for (const auto &control : controls) {
+          hpipm_primal.insert(hpipm_primal.end(), control.data(), control.data() + control.size());
+        }
+      }
+      nlohmann::json sample = {
+        {"scenario", name},
+        {"index", index},
+        {"hpipm_valid", result.valid},
+        {"hpipm_status", static_cast<int>(result.status)},
+        {"hpipm_solve_seconds", result.solve_seconds},
+        {"hpipm_first_control",
+         {result.first_control.x(), result.first_control.y(), result.first_control.z()}},
+        {"hpipm_primal", hpipm_primal},
+        {"stages", nlohmann::json::array()}
+      };
+      for (const auto &stage : stages)
+        sample["stages"].push_back(stageToJson(stage));
+      output["samples"].push_back(std::move(sample));
+      if (result.valid)
+        last_control = result.first_control;
+    }
+  }
+  std::ofstream file(path);
+  if (!file) {
+    std::cerr << "cannot open QP output: " << path << '\n';
+    return 2;
+  }
+  file << output;
+  if (!file) {
+    std::cerr << "cannot write QP output: " << path << '\n';
+    return 2;
+  }
+  std::cout << "Exported " << output["samples"].size() << " QPs to " << path << '\n';
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -257,6 +382,10 @@ int main(int argc, char **argv) {
   if (argc > 1 && std::string(argv[1]) == "--boundary-stress") {
     runBoundaryStress(solver, config, limits);
     return 0;
+  }
+  if (argc > 2 && std::string(argv[1]) == "--export-qp") {
+    const int count = argc > 3 ? std::stoi(argv[3]) : 8;
+    return exportQp(argv[2], count, config, limits);
   }
   std::cout << "FORMULATION state=" << mpc_controller::coupled_mpc::kStateDimension
             << " input=" << mpc_controller::coupled_mpc::kInputDimension

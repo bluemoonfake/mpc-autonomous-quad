@@ -44,6 +44,7 @@ struct Trajectory {
 
 struct Horizon {
   TrackingLimits limits{};
+  Point current{};
   std::array<Point, kHorizonLength> points{};
 };
 
@@ -269,6 +270,9 @@ private:
     }
 
     double stage_time = trajectory_age_seconds;
+    if (!sampleValidated(trajectory, stage_time, horizon.current)) {
+      return false;
+    }
     for (std::size_t step = 0; step < kHorizonLength; ++step) {
       stage_time += (step == 0) ? dt_first : dt_later;
       if (!sampleValidated(trajectory, stage_time, horizon.points[step])) {
@@ -277,6 +281,52 @@ private:
     }
     return true;
   }
+};
+
+// Keep rolling references so delayed measurements can be compared at their source time.
+// Storage is allocated by reference callbacks; sampling performs no allocation.
+class ReferenceHistory final {
+public:
+  void push(ValidatedTrajectory trajectory) {
+    entries_[next_] = std::move(trajectory);
+    next_ = (next_ + 1) % entries_.size();
+  }
+
+  void reset() noexcept {
+    for (auto &entry : entries_) {
+      entry.reset();
+    }
+    next_ = 0;
+  }
+
+  bool sample(double timestamp_seconds, Point &output) const noexcept {
+    for (std::size_t offset = 0; offset < entries_.size(); ++offset) {
+      const auto &entry = entries_[(next_ + entries_.size() - 1 - offset) % entries_.size()];
+      if (sampleCovered(entry, timestamp_seconds, output)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool sampleCovered(
+    const ValidatedTrajectory &trajectory, double timestamp_seconds, Point &output
+  ) noexcept {
+    if (!trajectory.valid() || !std::isfinite(timestamp_seconds)) {
+      return false;
+    }
+    const auto &value = trajectory.get();
+    const double elapsed = timestamp_seconds - value.header_time_seconds;
+    if (elapsed < value.points.front().time_from_start ||
+        elapsed > value.points.back().time_from_start) {
+      return false;
+    }
+    return TrajectoryResampler::sampleAt(trajectory, elapsed, output);
+  }
+
+private:
+  std::array<ValidatedTrajectory, 64> entries_{};
+  std::size_t next_ = 0;
 };
 
 }  // namespace mpc_controller::reference

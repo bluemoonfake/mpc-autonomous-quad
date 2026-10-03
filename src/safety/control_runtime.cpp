@@ -18,6 +18,8 @@ ControlOutput ControlRuntime::update(
   output.result = controller_.update(measured, horizon);
   if (output.result.valid) {
     output.command = output.result.control;
+    output.command[0] -= measured.disturbance_enu_m_s2[0];
+    output.command[1] -= measured.disturbance_enu_m_s2[1];
     return output;
   }
 

@@ -1,15 +1,16 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 #include <Eigen/Core>
 #include <Eigen/Geometry>
-#include <px4_msgs/msg/hover_thrust_estimate.hpp>
 #include <px4_msgs/msg/vehicle_angular_velocity.hpp>
 #include <px4_msgs/msg/vehicle_attitude.hpp>
 #include <px4_msgs/msg/vehicle_local_position.hpp>
@@ -23,6 +24,7 @@
 #include "estimation/state_admission.hpp"
 #include "mpc_controller/msg/force_attitude_setpoint.hpp"
 #include "mpc_controller/msg/vehicle_state.hpp"
+#include "safety/input_timing.hpp"
 #include "trajectory/mission_loader.hpp"
 
 class VehicleStateBridgeNode final : public rclcpp::Node {
@@ -281,6 +283,9 @@ private:
     State state;
     state.header.stamp = get_clock()->now();
     state.header.frame_id = frame_id_;
+    state.position_timestamp_sample_us = position.timestamp_sample;
+    state.attitude_timestamp_sample_us = attitude.timestamp_sample;
+    state.angular_velocity_timestamp_sample_us = angular_velocity.timestamp_sample;
     state.position = converted.position_enu;
     state.velocity = converted.velocity_enu;
     state.acceleration = converted.acceleration_enu;
@@ -383,6 +388,26 @@ public:
         node, Settings{"MPC Controller"}.preventArming(true)
       ),  // mode can be activated while disarm
       node_(node) {
+    thrust_mapping_.vehicle_mass_kg =
+      node.declare_parameter("vehicle_mass_kg", thrust_mapping_.vehicle_mass_kg);
+    thrust_mapping_.rotor_thrust_coefficient =
+      node.declare_parameter("rotor_thrust_coefficient", thrust_mapping_.rotor_thrust_coefficient);
+    thrust_mapping_.rotor_max_speed_rad_s =
+      node.declare_parameter("rotor_max_speed_rad_s", thrust_mapping_.rotor_max_speed_rad_s);
+    thrust_mapping_.min_normalized_thrust =
+      node.declare_parameter("min_normalized_thrust", thrust_mapping_.min_normalized_thrust);
+    thrust_mapping_.max_normalized_thrust =
+      node.declare_parameter("max_normalized_thrust", thrust_mapping_.max_normalized_thrust);
+    constexpr double gravity_m_s2 = 9.80665;
+    const auto hover_thrust =
+      mpc_controller::px4_thrust::specificForceToBodyFrdZ(gravity_m_s2, thrust_mapping_);
+    if (!hover_thrust) {
+      throw std::invalid_argument(
+        "Invalid thrust mapping: mass, rotor coefficient and speed must be positive and finite; "
+        "normalized limits must satisfy 0 <= min <= max <= 1 with max > 0"
+      );
+    }
+    hover_thrust_body_z_ = *hover_thrust;
     attitude_setpoint_ = std::make_shared<px4_ros2::AttitudeSetpointType>(*this);
 
     force_setpoint_sub_ = node.create_subscription<mpc_controller::msg::ForceAttitudeSetpoint>(
@@ -394,19 +419,8 @@ public:
         }
         std::lock_guard<std::mutex> lock(mutex_);
         latest_setpoint_ = *msg;
-        last_setpoint_time_ = node_.now();
+        last_setpoint_time_ = std::chrono::steady_clock::now();
         sendSetpoint();
-      }
-    );
-
-    hover_thrust_sub_ = node.create_subscription<px4_msgs::msg::HoverThrustEstimate>(
-      "/fmu/out/hover_thrust_estimate",
-      rclcpp::QoS(10).best_effort(),
-      [this](const px4_msgs::msg::HoverThrustEstimate::SharedPtr msg) {
-        if (msg && msg->valid && std::isfinite(msg->hover_thrust) && msg->hover_thrust > 0.05f) {
-          std::lock_guard<std::mutex> lock(mutex_);
-          hover_thrust_ = msg->hover_thrust;
-        }
       }
     );
 
@@ -427,10 +441,10 @@ public:
       rclcpp::QoS(1).reliable().transient_local()
     );
     publishModeState(false);
+    external_mode_state_timer_ =
+      node.create_wall_timer(std::chrono::seconds(1), [this]() { publishModeState(isActive()); });
 
-    RCLCPP_INFO(
-      node_.get_logger(), "MpcFlightMode initialized: registered with PX4 Flight Mode Manager"
-    );
+    RCLCPP_INFO(node_.get_logger(), "MpcFlightMode initialized; PX4 registration pending");
   }
 
   void onActivate() override {
@@ -451,18 +465,20 @@ public:
 
   void sendSetpoint() {
     if (!latest_setpoint_ || !last_setpoint_time_) {
-      // Stream level attitude and neutral hover thrust while waiting for MPC
+      // Level attitude and nominal hover thrust do not provide position/altitude hold.
       const Eigen::Quaternionf q_level = Eigen::Quaternionf::Identity();
-      const Eigen::Vector3f thrust_frd(0.f, 0.f, -static_cast<float>(hover_thrust_));
+      const Eigen::Vector3f thrust_frd(0.f, 0.f, static_cast<float>(hover_thrust_body_z_));
       attitude_setpoint_->update(q_level, thrust_frd);
       return;
     }
 
-    const double age = (node_.now() - *last_setpoint_time_).seconds();
+    const double age = mpc_controller::input_timing::ageSeconds(
+      std::chrono::steady_clock::now(), *last_setpoint_time_
+    );
     if (age > 0.5) {
-      // Stale setpoint: command level hover
+      // Use the same nominal fallback when the MPC stream stops.
       const Eigen::Quaternionf q_level = Eigen::Quaternionf::Identity();
-      const Eigen::Vector3f thrust_frd(0.f, 0.f, -static_cast<float>(hover_thrust_));
+      const Eigen::Vector3f thrust_frd(0.f, 0.f, static_cast<float>(hover_thrust_body_z_));
       attitude_setpoint_->update(q_level, thrust_frd);
       return;
     }
@@ -480,14 +496,18 @@ public:
       q_frd_ned = q_frd_ned_opt->cast<float>();
     }
 
-    // Compute normalized collective thrust: T_norm = hover_thrust * (collective_specific_force / g)
-    constexpr double gravity = 9.80665;
-    const double specific_force = latest_setpoint_->desired_collective_specific_force_m_s2;
-    double thrust_norm = hover_thrust_ * (specific_force / gravity);
-    thrust_norm = std::clamp(thrust_norm, 0.05, 0.95);
+    const auto thrust_body_z = mpc_controller::px4_thrust::specificForceToBodyFrdZ(
+      latest_setpoint_->desired_collective_specific_force_m_s2, thrust_mapping_
+    );
+    if (!thrust_body_z) {
+      RCLCPP_WARN_THROTTLE(
+        node_.get_logger(), *node_.get_clock(), 2000, "Rejecting invalid collective specific force"
+      );
+      return;
+    }
 
     // Body FRD Z thrust is negative (e.g. [0, 0, -T])
-    const Eigen::Vector3f thrust_frd(0.f, 0.f, -static_cast<float>(thrust_norm));
+    const Eigen::Vector3f thrust_frd(0.f, 0.f, static_cast<float>(*thrust_body_z));
 
     const auto yaw_rate_ned =
       mpc_controller::px4_control::enuYawRateToNed(latest_setpoint_->desired_yaw_rate_rad_s);
@@ -511,19 +531,26 @@ private:
   rclcpp::Node &node_;
   std::shared_ptr<px4_ros2::AttitudeSetpointType> attitude_setpoint_;
   rclcpp::Subscription<mpc_controller::msg::ForceAttitudeSetpoint>::SharedPtr force_setpoint_sub_;
-  rclcpp::Subscription<px4_msgs::msg::HoverThrustEstimate>::SharedPtr hover_thrust_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr mission_completed_sub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr external_mode_state_publisher_;
+  rclcpp::TimerBase::SharedPtr external_mode_state_timer_;
   std::optional<mpc_controller::msg::ForceAttitudeSetpoint> latest_setpoint_;
-  std::optional<rclcpp::Time> last_setpoint_time_;
-  double hover_thrust_ = 0.60;
+  std::optional<std::chrono::steady_clock::time_point> last_setpoint_time_;
+  mpc_controller::px4_thrust::Mapping thrust_mapping_;
+  double hover_thrust_body_z_ = 0.0;
   std::mutex mutex_;
 };
 
 int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
+  int result = 0;
   try {
     auto attitude_node = std::make_shared<px4_ros2::NodeWithMode<MpcFlightMode>>(kNodeName, false);
+    RCLCPP_INFO(
+      attitude_node->get_logger(),
+      "MPC Controller registered with PX4: mode_id=%u",
+      static_cast<unsigned>(attitude_node->getMode().id())
+    );
     auto state_node = std::make_shared<VehicleStateBridgeNode>();
     rclcpp::executors::MultiThreadedExecutor executor;
     executor.add_node(attitude_node);
@@ -531,7 +558,8 @@ int main(int argc, char **argv) {
     executor.spin();
   } catch (const std::exception &e) {
     std::cerr << "px4_attitude_mode_node exception: " << e.what() << std::endl;
+    result = 1;
   }
   rclcpp::shutdown();
-  return 0;
+  return result;
 }

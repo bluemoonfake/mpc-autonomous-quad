@@ -6,9 +6,11 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <vector>
 
 #include <Eigen/Core>
 
+#include "mpc/qp_data.hpp"
 #include "types.hpp"
 
 namespace mpc_controller::coupled_mpc {
@@ -105,6 +107,8 @@ struct Limits {
   // Mission-level jerk bounds. Jerk-rate bounds come from Configuration.
   double max_jerk_xy = 0.0;
   double max_jerk_z = 0.0;
+  // Estimated non-thrust acceleration in world ENU; Z compensation is disabled.
+  Input disturbance_enu_m_s2 = Input::Zero();
 };
 
 struct Result {
@@ -156,5 +160,16 @@ private:
   class Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Export the exact OCP-QP assembled for an offline solver comparison.
+// This copies stage data and must not be called from the control loop.
+bool buildBenchmarkQp(
+  const Configuration &configuration,
+  const State &initial_state,
+  const Reference &reference,
+  const Input &last_control,
+  const Limits &limits,
+  std::vector<QpStageData> &stages
+);
 
 }  // namespace mpc_controller::coupled_mpc

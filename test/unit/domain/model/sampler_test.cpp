@@ -8,6 +8,7 @@ namespace {
 
 using mpc_controller::reference::Horizon;
 using mpc_controller::reference::Point;
+using mpc_controller::reference::ReferenceHistory;
 using mpc_controller::reference::Trajectory;
 using mpc_controller::reference::TrajectoryResampler;
 using mpc_controller::reference::ValidatedTrajectory;
@@ -26,6 +27,37 @@ Trajectory makeTrajectory() {
     Point{2.0, {4.0, 8.0, 5.0}, {5.0, 6.0, 7.0}, {8.0, 9.0, 10.0}, 1.0, 0.3},
   };
   return trajectory;
+}
+
+TEST(ReferenceHistory, SamplesDelayedStateWithoutClampingToNewReference) {
+  ReferenceHistory history;
+  history.push(ValidatedTrajectory(makeTrajectory()));
+  auto updated = makeTrajectory();
+  updated.header_time_seconds = 10.5;
+  updated.points.front().position[0] = 99.0;
+  const ValidatedTrajectory latest(std::move(updated));
+  Point output;
+  EXPECT_FALSE(ReferenceHistory::sampleCovered(latest, 10.25, output));
+  ASSERT_TRUE(history.sample(10.25, output));
+  EXPECT_DOUBLE_EQ(output.position[0], 0.5);
+  EXPECT_FALSE(history.sample(9.99, output));
+  EXPECT_FALSE(history.sample(12.01, output));
+  history.reset();
+  EXPECT_FALSE(history.sample(10.25, output));
+}
+
+TEST(ReferenceHistory, UsesNewestCoveredReferenceAndBoundsRetention) {
+  ReferenceHistory history;
+  for (int index = 0; index < 70; ++index) {
+    auto trajectory = makeTrajectory();
+    trajectory.header_time_seconds = 10.0 + index;
+    trajectory.points.front().position[0] = index;
+    history.push(ValidatedTrajectory(std::move(trajectory)));
+  }
+  Point output;
+  ASSERT_TRUE(history.sample(79.0, output));
+  EXPECT_DOUBLE_EQ(output.position[0], 69.0);
+  EXPECT_FALSE(history.sample(10.0, output));
 }
 
 TEST(TrajectoryResampler, InterpolatesPositionVelocityAccelerationAndYaw) {
@@ -87,6 +119,8 @@ TEST(TrajectoryResampler, ValidatedSnapshotSupportsHorizonSampling) {
   Horizon horizon;
   ASSERT_TRUE(TrajectoryResampler::buildHorizon(validated, 0.0, 0.1, 0.5, horizon));
   EXPECT_DOUBLE_EQ(horizon.limits.max_speed_xy, 4.0);
+  EXPECT_DOUBLE_EQ(horizon.current.time_from_start, 0.0);
+  EXPECT_EQ(horizon.current.position, (std::array<double, 3>{0.0, 0.0, 1.0}));
   EXPECT_DOUBLE_EQ(horizon.limits.max_control_rate_z, 2.0);
   EXPECT_DOUBLE_EQ(horizon.points[0].time_from_start, 0.1);
   EXPECT_DOUBLE_EQ(horizon.points[1].time_from_start, 0.6);

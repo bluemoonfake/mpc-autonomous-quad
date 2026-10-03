@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flight performance dashboard</title>
+<style>
+:root{color-scheme:dark;--bg:#0b111b;--panel:#142033;--plot:#101a29;--border:#30425b;--text:#e9f1fb;--muted:#aebed2}
+*{box-sizing:border-box}body{margin:0;padding:22px;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}h1{font-size:25px;margin:0}h2{font-size:16px;margin:0 0 10px}p{line-height:1.5}button,select,input{font:inherit}button,select{border:1px solid var(--border);background:#21334c;border-radius:4px;padding:7px 9px;color:var(--text);cursor:pointer}button:hover{background:#334b69}button:disabled{opacity:.5;cursor:wait}.wrap{max-width:1600px;margin:auto}.head,.controls,.cards,.grid{display:flex;gap:12px;flex-wrap:wrap}.panel,.card{background:var(--panel);border:1px solid var(--border);padding:14px;border-radius:6px}.cards{margin:14px 0}.card{flex:1;min-width:145px}.card small,.meta{color:var(--muted)}.card strong{display:block;font-size:20px;margin-top:5px}.grid>.panel{flex:1 1 540px;min-width:320px}.panel.full{width:100%;margin-top:12px}.wide{margin-top:12px}.plot{height:480px}.stackplot{height:510px}.errorplot{height:620px}.smallplot{height:310px}.controls{gap:7px;align-items:center;margin-bottom:8px}.controls input[type=range]{flex:1;min-width:160px}.controls input[type=number]{width:90px;padding:5px;border:1px solid var(--border)}.meta{font-size:12px;overflow-wrap:anywhere;line-height:1.5}.note{color:#f6ca84}#timeLabel{font-variant-numeric:tabular-nums}#message{min-height:20px}details{margin-top:8px}pre{white-space:pre-wrap;max-height:350px;overflow:auto;font-size:12px}.benchmarkplot{height:420px}.table-scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:12px}th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--border);white-space:nowrap}th{color:var(--muted)}
+</style><script>__PLOTLY_JS__</script></head>
+<body><div class="wrap">
+<div class="head"><div><h1>Flight performance</h1><p id="runTitle"></p></div><div class="controls"><button id="saveView">Save view</button><button id="loadView">Load view</button><input id="viewFile" type="file" accept=".json" hidden></div></div>
+<div id="cards" class="cards"></div>
+<div class="panel controls"><label>Evaluation interval <select id="phase"><option value="all">All known-active samples</option><option value="custom">Selected time interval</option></select></label><label>From <input id="phaseStart" type="number" step="0.1"> s</label><label>To <input id="phaseEnd" type="number" step="0.1"> s</label><button id="applyPhase">Apply interval</button><span id="phaseStatus" class="meta"></span></div>
+<div class="grid wide">
+<div class="panel"><h2>3D trajectory — ENU · m</h2><div class="controls"><button id="resetCamera">Reset camera</button><button id="shot3d">3D PNG</button></div><div id="plot3d" class="plot"></div><div class="meta">Drag: rotate · Shift + drag or pan tool: move · Scroll: zoom. 3D overview keeps the complete trajectory.</div></div>
+<div class="panel"><h2>XY trajectory — horizontal replay · m</h2>
+<div class="controls"><button id="reverse">Reverse</button><button id="play">Play / Resume</button><button id="pause">Pause</button><button id="stepBack">−1 s</button><button id="stepForward">+1 s</button><select id="speed" aria-label="Replay speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></div>
+<div class="controls"><input id="seek" aria-label="Replay time" type="range" step="any"><span id="timeLabel"></span></div>
+<div class="controls"><label><input id="fullPath" type="checkbox" checked> Full measured path (faint)</label><button id="shotXY">XY PNG</button><span id="playState" class="meta">Paused</span></div>
+<div id="plotXY" class="plot"></div><div id="message" class="meta" role="status"></div></div></div>
+<div class="panel full"><h2>Position X / Y / Z · m</h2><p class="meta">Measured: cyan solid · same-time tracking reference: orange dashed. Use the legend to isolate either line; hover shows measured minus reference.</p><div id="position" class="stackplot"></div></div>
+<div class="panel full"><h2>Tracking error X / Y / Z and norm · m</h2><p class="meta">Signed error = measured − same-time reference. Only known-active, source-aligned samples appear; gaps remain open.</p><div id="error" class="errorplot"></div></div>
+<div class="panel full"><h2>Velocity X / Y / Z · m/s</h2><div id="velocity" class="stackplot"></div></div>
+<div class="panel full"><h2>Acceleration X / Y / Z · m/s²</h2><div id="acceleration" class="stackplot"></div></div>
+<div class="grid wide"><div class="panel"><h2>Solver duration · ms</h2><div id="solver" class="smallplot"></div></div><div class="panel"><h2>Command channels (independent sources)</h2><div id="commands" class="smallplot"></div></div></div>
+<div class="panel full"><h2>Offline solver benchmark — deterministic QPs</h2><p class="meta">Independent of this flight. Each solver receives the same exported QPs; this panel does not replay flight logs or establish SITL/HITL/real-flight timing.</p><div id="benchmarkMeta" class="meta"></div><div id="benchmarkPlot" class="benchmarkplot"></div><div class="table-scroll"><table id="benchmarkTable"></table></div><p id="benchmarkUnavailable" class="meta"></p><details><summary>Benchmark provenance and sample outcomes</summary><pre id="benchmarkDetails"></pre></details></div>
+<div class="panel wide"><h2>Run comparison</h2><div id="comparison" class="smallplot"></div><p id="comparisonNotes" class="meta"></p><details><summary>Mission, configuration and revision per run</summary><pre id="comparisonConfig"></pre></details></div>
+<div class="panel wide"><h2>Parameter assessment</h2><div id="assessment"></div></div>
+<div class="panel wide"><h2>Evidence and limitations</h2><p id="evidence"></p><div id="manifest" class="meta"></div><details><summary>Run provenance</summary><pre id="provenance"></pre></details></div>
+</div><script>
+const run=__RUN_DATA_JSON__, d=run.data, m=run.summary, t=d.time, n=t.length;
+const sampleTimes=d.sample_time.map((value,k)=>Number.isFinite(value)?value:t[k]);
+const blue='#59d9ed',red='#ffac70',green='#82d7a7',gray='#9fb1c7',purple='#bda5ff',grid='#304157',plotBg='#101a29',paperBg='#142033',textColor='#e9f1fb';
+const byId=id=>document.getElementById(id),fmt=(v,unit='')=>v==null?'unavailable':Number(v).toFixed(2)+unit;
+const finite=v=>typeof v==='number'&&Number.isFinite(v),hasData=v=>Array.isArray(v)&&v.some(finite);
+const cfg={responsive:true,displaylogo:false,scrollZoom:true,modeBarButtonsToRemove:['select2d','lasso2d']};
+const cameraDefault={eye:{x:1.5,y:1.5,z:1.05},up:{x:0,y:0,z:1},center:{x:0,y:0,z:0}};
+let index=0,playTime=sampleTimes[0],playing=false,direction=1,lastFrame=null,lastDraw=0,ready=false,updating=false,revision=0,renderedRevision=-1;
+let phaseStart=sampleTimes[0],phaseEnd=sampleTimes[n-1];
+const timePlots=[];
+byId('runTitle').textContent=`${m.run_id} · ${m.environment} · ${n} samples · ${fmt(m.duration_seconds,' s')} · time origin: ${m.time_basis}`;
+byId('provenance').textContent=JSON.stringify(m,null,2);
+byId('manifest').textContent=`Source ${m.source_log} · SHA256 ${m.log_sha256} · revision ${m.source_revision} · recording ${m.recording_status} · deadline source ${m.deadline_source} · runtime readback ${m.configured_parameters_verified_as_effective}`;
+byId('evidence').textContent=`Tracking metrics use unique PX4 position samples, same-time reference, and known-active MPC mode. Missing/stale command channels are unavailable. ${m.metric_status}; coverage ${m.metric_coverage_status}, ${m.evaluated_samples} evaluated samples. ${m.validation_level}.`;
+function layout(ytitle){return {paper_bgcolor:paperBg,plot_bgcolor:plotBg,font:{color:textColor,size:12},margin:{l:70,r:22,b:55,t:48},xaxis:{title:`Time from ${m.time_basis} · s`,gridcolor:grid,zerolinecolor:'#536982'},yaxis:{title:ytitle,gridcolor:grid,zerolinecolor:'#536982'},legend:{orientation:'h',y:1.13,font:{size:11},groupclick:'togglegroup'},uirevision:'hold',hovermode:'x unified',hoverlabel:{bgcolor:'#21334c',font:{color:textColor}}};}
+function broken(x,ys,times=t,gapThreshold=m.gap_threshold_seconds){const xs=[],values=ys.map(()=>[]);for(let k=0;k<x.length;k++){if(k&&times[k]-times[k-1]>gapThreshold){xs.push(null);for(const v of values)v.push(null);}xs.push(x[k]);ys.forEach((y,j)=>values[j].push(y?.[k]??null));}return [xs,...values];}
+function line(x,y,name,color,dash='solid',width=1.3,gapTimes=t){const [xs,ys]=broken(x,[y],gapTimes);return {x:xs,y:ys,type:'scatter',mode:'lines',name,line:{color,width,dash},connectgaps:false};}
+function path3(keys,name,color,dash='solid',visible=true){const [x,y,z]=broken(d[keys[0]],keys.slice(1).map(k=>d[k]));return {x,y,z,type:'scatter3d',mode:'lines',name,line:{color,width:2,dash},connectgaps:false,visible};}
+function path2(x,y,name,color,dash='solid',visible=true){return {...line(x,y,name,color,dash),visible};}
+function dot2(x,y,name,color,symbol='circle'){return {x:[x],y:[y],type:'scatter',mode:'markers',name,marker:{color,size:7,symbol}};}
+function extent(values){const valid=values.filter(finite);if(!valid.length)return [-1,1];let lo=Infinity,hi=-Infinity;for(const v of valid){lo=Math.min(lo,v);hi=Math.max(hi,v);}const pad=Math.max(.5,(hi-lo)*.06);return [lo-pad,hi+pad];}
+function plotTime(k){return sampleTimes[k];}
+function selected(k){const stamp=plotTime(k);return d.evaluated[k]&&stamp>=phaseStart&&stamp<=phaseEnd;}
+function updateCards(){const values=d.e3d.filter((v,k)=>selected(k)&&finite(v)).sort((a,b)=>a-b);const rmse=values.length?Math.sqrt(values.reduce((s,v)=>s+v*v,0)/values.length):null;const p95=values.length?(()=>{const p=(values.length-1)*.95,lo=Math.floor(p),hi=Math.ceil(p);return values[lo]+(p-lo)*(values[hi]-values[lo]);})():null;let active=0,aligned=0;for(let k=0;k<n;k++){if(plotTime(k)>=phaseStart&&plotTime(k)<=phaseEnd&&d.active_scope[k]){active++;if(d.aligned[k])aligned++;}}const cards=[['3D RMSE',fmt(rmse,' m')],['P95 3D error',fmt(p95,' m')],['Active aligned coverage',active?fmt(100*aligned/active,'%'):'unavailable'],['Evaluated unique samples',values.length],['Solver P95 (full active run)',fmt(m.solve_time_p95_ms,' ms')],['Solver deadline',fmt(m.configured_solver_deadline_ms,' ms')],['Deadline misses (full active run)',m.deadline_misses??'unavailable']];byId('cards').replaceChildren();for(const [label,value] of cards){const card=document.createElement('div');card.className='card';const small=document.createElement('small');small.textContent=label;const strong=document.createElement('strong');strong.textContent=value;card.append(small,strong);byId('cards').append(card);}byId('phaseStatus').textContent=`${fmt(phaseStart,' s')} to ${fmt(phaseEnd,' s')} · ${values.length} unique evaluated samples`;}
+function attachTimeline(id){const g=byId(id);timePlots.push(id);g.on('plotly_click',event=>seekTime(event.points[0].x));g.addEventListener('click',event=>{if(event.target.closest('.modebar,.legend'))return;const box=g.getBoundingClientRect(),axis=g._fullLayout?.xaxis;const px=event.clientX-box.left-axis._offset;if(px>=0&&px<=axis._length)seekTime(axis.p2l(px));});}
+function errorTrace(key,name,color){
+  const x=[],y=[];
+  let previous=-1;
+  for(let k=0;k<n;k++){
+    const stamp=plotTime(k);
+    if(selected(k)){
+      if(previous>=0&&stamp-plotTime(previous)>m.gap_threshold_seconds){x.push(null);y.push(null);}
+      x.push(stamp);y.push(d[key][k]);previous=k;
+    }else if(!(d.aligned[k]&&d.active_scope[k])){x.push(stamp);y.push(null);}
+  }
+  return {x,y,type:'scatter',mode:'lines',name,line:{color,width:1.25},connectgaps:false};
+}
+function syncErrorAxis(){
+  if(!byId('error').data)return Promise.resolve();
+  const activeKeys=['ex','ey','ez'];
+  let signedMax=.05,normMax=.05;
+  for(let k=0;k<n;k++)if(selected(k)){
+    for(const key of activeKeys)if(finite(d[key][k]))signedMax=Math.max(signedMax,Math.abs(d[key][k]));
+    if(finite(d.e3d[k]))normMax=Math.max(normMax,d.e3d[k]);
+  }
+  const updates={'yaxis.range':[-1.08*signedMax,1.08*signedMax],
+    'yaxis2.range':[-1.08*signedMax,1.08*signedMax],
+    'yaxis3.range':[-1.08*signedMax,1.08*signedMax],
+    'yaxis4.range':[0,1.08*normMax]};
+  return Plotly.relayout('error',updates);
+}
+async function plotStack(id,quantity,unit){
+  const traces=[],rows=id==='error'?4:3,lay=layout(unit);
+  const axisColors=[blue,red,purple,gray];
+  for(let j=0;j<rows;j++){
+    const axisName=j?'y'+(j+1):'y',layoutName=j?'yaxis'+(j+1):'yaxis';
+    lay[layoutName]={title:(['X','Y','Z','3D norm'][j])+' · '+unit,
+      domain:[(rows-j-1)/rows+.025,(rows-j)/rows-.025],gridcolor:grid,
+      zeroline:true,zerolinecolor:'#586d87',zerolinewidth:1};
+    if(id==='error'){
+      const key=['ex','ey','ez','e3d'][j];
+      traces.push({...errorTrace(key,['X','Y','Z','norm'][j],axisColors[j]),
+        yaxis:axisName,showlegend:false,
+        hovertemplate:`${['X','Y','Z','3D norm'][j]} error: %{y:.3f} ${unit}<extra></extra>`});
+      continue;
+    }
+    const axis=['x','y','z'][j],measuredKey=({position:'p',velocity:'v',acceleration:'a'})[id]+axis;
+    const referenceKey=id==='position'?'r'+axis:'r'+measuredKey;
+    const delta=d[measuredKey].map((value,k)=>finite(value)&&finite(d[referenceKey]?.[k])
+      ?value-d[referenceKey][k]:null);
+    for(const [key,name,color,dash,visible] of quantity(axis)){
+      if(!hasData(d[key]))continue;
+      const reference=key===referenceKey;
+      const traceTimes=key.startsWith('nr')?t:key.startsWith('pr')?d.preview_time:sampleTimes;
+      if(!hasData(traceTimes))continue;
+      const trace=line(traceTimes,d[key],name,color,dash,reference?1.65:1.2,traceTimes);
+      trace.yaxis=axisName;
+      trace.legendgroup=name;
+      trace.showlegend=j===0;
+      trace.visible=visible??true;
+      if(key===measuredKey){
+        trace.customdata=broken(sampleTimes,[delta],sampleTimes)[1];
+        trace.hovertemplate=`${['X','Y','Z'][j]} measured: %{y:.3f} ${unit}<br>Measured − reference: %{customdata:.3f} ${unit}<extra></extra>`;
+      }else{
+        trace.hovertemplate=`${['X','Y','Z'][j]} ${name}: %{y:.3f} ${unit}<extra></extra>`;
+      }
+      traces.push(trace);
+    }
+  }
+  lay.xaxis.anchor='y'+rows;
+  if(!traces.some(trace=>hasData(trace.y))){
+    byId(id).textContent=id==='error'?'Tracking error unavailable: no aligned, known-active samples.':'Channel unavailable in this log.';
+    byId(id).style.height='auto';return;
+  }
+  await Plotly.newPlot(id,traces,lay,cfg);
+  attachTimeline(id);
+  if(id==='error')await syncErrorAxis();
+}
+function nearestTime(value){let nearest=0,distance=Infinity;for(let k=0;k<n;k++){const delta=Math.abs(sampleTimes[k]-value);if(delta<=distance){distance=delta;nearest=k;}}return nearest;}
+function seekTime(value){playing=false;lastFrame=null;setIndex(nearestTime(value));}
+function setIndex(k){index=Math.max(0,Math.min(n-1,Math.round(k)));playTime=plotTime(index);revision++;void renderReplay();}
+async function renderReplay(){if(!ready||updating)return;updating=true;try{while(renderedRevision!==revision){const requestedRevision=revision,k=index;const [px,py]=broken(d.px.slice(0,k+1),[d.py.slice(0,k+1)]);const [rx,ry]=broken(d.rx.slice(0,k+1),[d.ry.slice(0,k+1)]);const good=finite(d.px[k])&&finite(d.py[k]);const refGood=finite(d.rx[k])&&finite(d.ry[k]);await Plotly.restyle('plotXY',{x:[px,rx,[good?d.px[k]:null],[refGood?d.rx[k]:null]],y:[py,ry,[good?d.py[k]:null],[refGood?d.ry[k]:null]]},[0,1,5,6]);await Promise.all(timePlots.map(id=>Plotly.relayout(id,{shapes:[{type:'line',xref:'x',yref:'paper',x0:plotTime(k),x1:plotTime(k),y0:0,y1:1,line:{color:'#7c8fa9',width:1,dash:'dot'}}]})));byId('seek').value=plotTime(k);byId('timeLabel').textContent=`${fmt(plotTime(k),' s')} / ${fmt(sampleTimes[n-1],' s')}`;byId('playState').textContent=playing?(direction===1?'Playing':'Reversing'):'Paused';const gap=k>0&&plotTime(k)-plotTime(k-1)>m.gap_threshold_seconds;byId('message').textContent=gap?'Recorded time gap before this sample.':(!good?'Measured position unavailable at this sample.':(!refGood?'Same-time reference unavailable at this sample.':''));renderedRevision=requestedRevision;}}catch(error){byId('message').textContent='Replay error: '+error.message;playing=false;}finally{updating=false;}}
+function animate(stamp){if(ready&&playing&&lastFrame!==null){playTime=Math.max(sampleTimes[0],Math.min(sampleTimes[n-1],playTime+(stamp-lastFrame)/1000*Number(byId('speed').value)*direction));const next=nearestTime(playTime);if(next!==index&&stamp-lastDraw>=50){index=next;revision++;void renderReplay();lastDraw=stamp;}if(playTime===sampleTimes[0]||playTime===sampleTimes[n-1]){playing=false;index=nearestTime(playTime);revision++;void renderReplay();}}lastFrame=stamp;requestAnimationFrame(animate);}
+byId('seek').min=sampleTimes[0];byId('seek').max=sampleTimes[n-1];byId('seek').value=sampleTimes[0];byId('seek').oninput=e=>seekTime(Number(e.target.value));
+byId('play').onclick=()=>{direction=1;playing=true;lastFrame=null;byId('playState').textContent='Playing';};byId('reverse').onclick=()=>{direction=-1;playing=true;lastFrame=null;byId('playState').textContent='Reversing';};byId('pause').onclick=()=>{playing=false;byId('playState').textContent='Paused';};byId('stepBack').onclick=()=>seekTime(plotTime(index)-1);byId('stepForward').onclick=()=>seekTime(plotTime(index)+1);
+byId('fullPath').onchange=e=>Plotly.restyle('plotXY',{visible:e.target.checked},[4]);
+byId('resetCamera').onclick=()=>Plotly.relayout('plot3d',{'scene.camera':cameraDefault});
+async function downloadPlot(id){try{await Plotly.downloadImage(id,{format:'png',filename:`${m.run_id}_${id==='plot3d'?'3d':'xy'}`,width:1200,height:850,scale:2});}catch(error){byId('message').textContent='Image export failed: '+error.message;}}
+byId('shot3d').onclick=()=>downloadPlot('plot3d');byId('shotXY').onclick=()=>downloadPlot('plotXY');
+byId('saveView').onclick=()=>{const value={schema_version:3,run_id:m.run_id,time_seconds:plotTime(index),camera:byId('plot3d')._fullLayout.scene.camera,xy:{x:byId('plotXY')._fullLayout.xaxis.range,y:byId('plotXY')._fullLayout.yaxis.range},phase:{start:phaseStart,end:phaseEnd},speed:Number(byId('speed').value),full_path:byId('fullPath').checked};const url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'}));const link=document.createElement('a');link.href=url;link.download=`${m.run_id}_view.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+byId('loadView').onclick=()=>byId('viewFile').click();byId('viewFile').onchange=async e=>{try{const value=JSON.parse(await e.target.files[0].text());if(value.schema_version!==3||value.run_id!==m.run_id||!finite(value.time_seconds))throw Error('View schema/run does not match this report');if(value.camera)await Plotly.relayout('plot3d',{'scene.camera':value.camera});if(value.xy?.x?.length===2&&value.xy?.y?.length===2)await Plotly.relayout('plotXY',{'xaxis.range':value.xy.x,'yaxis.range':value.xy.y});if(value.phase&&finite(value.phase.start)&&finite(value.phase.end)){byId('phase').value='custom';byId('phaseStart').value=value.phase.start;byId('phaseEnd').value=value.phase.end;await applyPhase();}if(['0.25','0.5','1','2','4'].includes(String(value.speed)))byId('speed').value=value.speed;byId('fullPath').checked=!!value.full_path;await Plotly.restyle('plotXY',{visible:!!value.full_path},[4]);seekTime(value.time_seconds);}catch(error){byId('message').textContent='Load view failed: '+error.message;}finally{e.target.value='';}};
+async function applyPhase(){const custom=byId('phase').value==='custom';const start=custom?Number(byId('phaseStart').value):sampleTimes[0],end=custom?Number(byId('phaseEnd').value):sampleTimes[n-1];if(!finite(start)||!finite(end)||start>end){byId('phaseStatus').textContent='Invalid interval';return;}const boundedStart=Math.max(sampleTimes[0],start),boundedEnd=Math.min(sampleTimes[n-1],end);if(boundedStart>boundedEnd){byId('phaseStatus').textContent='Interval outside run';return;}phaseStart=boundedStart;phaseEnd=boundedEnd;updateCards();if(byId('error').data){const keys=['ex','ey','ez','e3d'],colors=[blue,red,purple,gray],traces=keys.map((key,j)=>errorTrace(key,'',colors[j]));await Plotly.restyle('error',{x:traces.map(trace=>trace.x),y:traces.map(trace=>trace.y)});await Plotly.relayout('error',{'xaxis.range':[phaseStart,phaseEnd]});await syncErrorAxis();}if(byId('comparison').data)await Plotly.relayout('comparison',{'xaxis.range':[phaseStart,phaseEnd]});byId('assessment').classList.toggle('note',custom);byId('assessment').title='Assessment uses the full active run; selected-interval KPI does not automatically produce tuning advice.';}
+byId('phaseStart').value=sampleTimes[0];byId('phaseEnd').value=sampleTimes[n-1];byId('applyPhase').onclick=applyPhase;
+for(const item of m.parameter_assessment||[]){const p=document.createElement('p'),strong=document.createElement('strong');strong.textContent=item.parameter+': ';p.append(strong,document.createTextNode(item.finding));byId('assessment').append(p);}const assessmentNote=document.createElement('p');assessmentNote.className='meta';assessmentNote.textContent='Assessment applies to the full active run. Suggested directions require timing/model checks and a matched SITL A/B experiment; they are not flight-validated parameter changes.';byId('assessment').append(assessmentNote);
+async function renderSolverBenchmark(){
+  const benchmark=run.solver_benchmark;
+  if(!benchmark){
+    byId('benchmarkPlot').textContent='No offline benchmark artifact. Run make solver-replay to create reports/solver_replay_latest.json, then regenerate this dashboard.';
+    byId('benchmarkPlot').style.height='auto';
+    return;
+  }
+  const summaries=benchmark.summaries;
+  const scenarios=[...new Set(summaries.map(item=>item.scenario))];
+  const solvers=[...new Set(summaries.map(item=>item.solver))];
+  const metric=value=>!finite(value)?'—':value!==0&&Math.abs(value)<.001?Number(value).toExponential(2):Number(value).toFixed(3);
+  byId('benchmarkMeta').textContent=`${benchmark.qp_samples} exported QPs · horizon ${benchmark.horizon} · reference budget ${benchmark.deadline_ms} ms · generated ${benchmark.generated_at_utc} · source revision ${benchmark.source_revision}${benchmark.source_dirty?' (dirty)':''} · QP SHA-256 ${benchmark.qp_sha256}`;
+  byId('benchmarkUnavailable').textContent='Solve percentiles include every timed attempt, including failures. '+(benchmark.unavailable.length?benchmark.unavailable.map(item=>`${item.solver}: ${item.reason}`).join(' · '):'All requested backends were available.');
+  byId('benchmarkDetails').textContent=JSON.stringify({artifact_path:benchmark.artifact_path,artifact_sha256:benchmark.artifact_sha256,replay_script_sha256:benchmark.replay_script_sha256,methodology:benchmark.methodology,package_versions:benchmark.package_versions,samples:benchmark.samples},null,2);
+  const columns=['Solver','Scenario','Success','Solve p50 · ms','Solve p95 · ms','Solve p99 · ms',`> ${benchmark.deadline_ms} ms`,'Setup p50 · ms','Max violation','Max |objective gap|','Max first-input gap'];
+  const table=byId('benchmarkTable'),head=document.createElement('thead'),body=document.createElement('tbody'),header=document.createElement('tr');
+  for(const label of columns){const cell=document.createElement('th');cell.textContent=label;header.append(cell);}head.append(header);
+  for(const item of summaries){
+    const row=document.createElement('tr');
+    const values=[item.solver,item.scenario,`${item.successes}/${item.samples}`,metric(item.solve_p50_ms),metric(item.solve_p95_ms),metric(item.solve_p99_ms),`${item.over_deadline}/${item.timed_samples}`,metric(item.setup_p50_ms),metric(item.max_violation),metric(item.max_abs_objective_gap),metric(item.max_first_input_gap)];
+    for(const value of values){const cell=document.createElement('td');cell.textContent=value;row.append(cell);}body.append(row);
+  }
+  table.replaceChildren(head,body);
+  const colors={hpipm:blue,casadi:red,osqp:green,gurobi:purple};
+  const traces=solvers.map(solver=>{
+    const values=scenarios.map(scenario=>summaries.find(item=>item.solver===solver&&item.scenario===scenario));
+    return {type:'scatter',mode:'lines+markers',name:solver.toUpperCase(),x:scenarios,y:values.map(item=>item?.solve_p50_ms??null),line:{color:colors[solver]??gray,width:1.5},marker:{color:colors[solver]??gray,size:6},customdata:values.map(item=>item?[item.solve_p99_ms,item.successes,item.samples]:[null,null,null]),hovertemplate:'%{x}<br>p50 solve: %{y:.3f} ms<br>p99 solve: %{customdata[0]:.3f} ms<br>success: %{customdata[1]}/%{customdata[2]}<extra>%{fullData.name}</extra>'};
+  });
+  traces.push({type:'scatter',mode:'lines',name:`Offline reference budget ${benchmark.deadline_ms} ms`,x:scenarios,y:scenarios.map(()=>benchmark.deadline_ms),line:{color:gray,width:1.2,dash:'dash'}});
+  await Plotly.newPlot('benchmarkPlot',traces,{...layout('Solve p50 · ms'),margin:{l:75,r:20,b:95,t:55},xaxis:{title:'Deterministic QP scenario',type:'category',gridcolor:grid,tickangle:-20},yaxis:{title:'Solve p50 · ms (log scale)',type:'log',gridcolor:grid},hovermode:'closest'},cfg);
+}
+async function comparison(){const runs=[{summary:m,time:sampleTimes,e3d:d.e3d},...run.comparisons];byId('comparisonConfig').textContent=JSON.stringify(runs.map(r=>({config_differences:r.config_differences,run_id:r.summary.run_id,environment:r.summary.environment,mission:r.summary.mission,time_basis:r.summary.time_basis,revision:r.summary.source_revision,config:r.summary.config_files,effective_parameters:r.summary.effective_parameters})),null,2);if(!run.comparisons.length){byId('comparison').textContent='Add --compare path/to/run.csv to compare runs.';return;}const hashes=runs.map(r=>r.summary.mission?.sha256);const comparable=hashes.every(h=>h&&h===hashes[0])&&runs.every(r=>r.summary.time_basis===runs[0].summary.time_basis&&r.summary.time_basis==='mission_start_utc'&&r.summary.mission_event_count<=1);byId('comparisonNotes').textContent=(comparable?'Mission hashes and time origins match. Review configuration/environment differences below.':'Mission/time alignment incomplete or differs. Curves are context only; parameter ranking is unavailable.')+' '+runs.map(r=>`${r.summary.run_id}: ${r.summary.environment}, ${r.summary.time_basis}, RMSE ${fmt(r.summary.rmse_3d_m,' m')}, deadline ${fmt(r.summary.configured_solver_deadline_ms,' ms')}`).join(' | ');const colors=[blue,red,green,gray];const traces=runs.filter(r=>hasData(r.e3d)).map((r,j)=>{const [x,y]=broken(r.time,[r.e3d],r.time,r.summary.gap_threshold_seconds);return {x,y,type:'scatter',mode:'lines+markers',name:r.summary.run_id,line:{color:colors[j%colors.length],width:1.3},marker:{size:2},connectgaps:false};});if(traces.length)await Plotly.newPlot('comparison',traces,layout('Known-active tracking norm · m'),cfg);else byId('comparison').textContent='Aligned, known-active error unavailable in compared runs.';}
+async function initialize(){for(const button of document.querySelectorAll('button'))button.disabled=true;try{const first=d.px.findIndex((v,k)=>finite(v)&&finite(d.py[k])),last=d.px.findLastIndex((v,k)=>finite(v)&&finite(d.py[k]));const start=Math.max(0,first),end=Math.max(0,last);await Plotly.newPlot('plot3d',[path3(['px','py','pz'],'Measured',blue),path3(['rx','ry','rz'],d.ref_label,red,'dash'),path3(['nrx','nry','nrz'],'Cycle reference at now (context)',gray,'dot','legendonly'),path3(['prx','pry','prz'],'Preview t+dt',green,'dot','legendonly'),{x:[d.px[start]],y:[d.py[start]],z:[d.pz[start]],type:'scatter3d',mode:'markers',name:'Start',marker:{color:blue,size:4}},{x:[d.px[end]],y:[d.py[end]],z:[d.pz[end]],type:'scatter3d',mode:'markers',name:'End',marker:{color:blue,size:4,symbol:'x'}}],{...layout(''),margin:{l:0,r:0,b:0,t:45},scene:{bgcolor:plotBg,xaxis:{title:'East X · m',gridcolor:grid,backgroundcolor:plotBg,color:textColor,zerolinecolor:'#536982'},yaxis:{title:'North Y · m',gridcolor:grid,backgroundcolor:plotBg,color:textColor,zerolinecolor:'#536982'},zaxis:{title:'Up Z · m',gridcolor:grid,backgroundcolor:plotBg,color:textColor,zerolinecolor:'#536982'},aspectmode:'data',camera:cameraDefault},uirevision:'camera'},cfg);if(byId('plot3d')._fullData[0].type!=='scatter3d'||!byId('plot3d')._fullLayout.scene)throw Error('3D renderer missing');const xs=[...d.px,...d.rx].filter(finite),ys=[...d.py,...d.ry].filter(finite);const traces=[path2([],[],'Measured trail',blue),path2([],[],d.ref_label,red,'dash'),path2(d.nrx,d.nry,'Cycle reference at now (context)',gray,'dot','legendonly'),path2(d.prx,d.pry,'Preview t+dt',green,'dot','legendonly'),{...path2(d.px,d.py,'Full measured path',gray),opacity:.22,showlegend:false},dot2(null,null,'Vehicle',blue),dot2(null,null,'Reference',red),dot2(d.px[start],d.py[start],'Start',blue),dot2(d.px[end],d.py[end],'End',blue,'x')];await Plotly.newPlot('plotXY',traces,{...layout('North Y · m'),margin:{l:60,r:15,b:50,t:65},xaxis:{title:'East X · m',gridcolor:grid,range:extent(xs)},yaxis:{title:'North Y · m',gridcolor:grid,range:extent(ys),scaleanchor:'x',scaleratio:1}},cfg);await Promise.all([plotStack('position',a=>[['p'+a,'Measured',blue],['r'+a,d.ref_label,red,'dash'],['nr'+a,'Cycle reference (context)',gray,'dot','legendonly'],['pr'+a,'Preview t+dt',green,'dot','legendonly']],'m'),plotStack('error',null,'m'),plotStack('velocity',a=>[['v'+a,'Measured',blue],['rv'+a,d.ref_label,red,'dash']],'m/s'),plotStack('acceleration',a=>[['a'+a,'Measured',blue],['ra'+a,d.ref_label,red,'dash']],'m/s²'),comparison(),renderSolverBenchmark()]);if(hasData(d.solve)){const traces=[line(t,d.solve,'Solve time',blue)];if(m.configured_solver_deadline_ms!=null)traces.push({x:[t[0],t[n-1]],y:[m.configured_solver_deadline_ms,m.configured_solver_deadline_ms],type:'scatter',mode:'lines',name:`${m.deadline_source} deadline ${m.configured_solver_deadline_ms} ms`,line:{color:red,width:1.2,dash:'dash'}});await Plotly.newPlot('solver',traces,layout('Duration · ms'),cfg);attachTimeline('solver');}else byId('solver').textContent='Solver channel unavailable.';const commands=[];if(hasData(d.requested_collective))commands.push(line(t,d.requested_collective,'Requested collective · m/s²',blue));for(const [key,name,color] of [['px4_thrust_z','PX4 thrust Z · normalized',red],['motor_max','Motor max · normalized',green]])if(hasData(d[key]))commands.push({...line(t,d[key],name,color),yaxis:'y2'});if(commands.length){await Plotly.newPlot('commands',commands,{...layout('Requested collective · m/s²'),margin:{l:65,r:70,b:55,t:55},yaxis2:{title:'Normalized command',overlaying:'y',side:'right',showgrid:false}},cfg);attachTimeline('commands');}else byId('commands').textContent='Fresh command channels unavailable.';ready=true;index=nearestTime(0);playTime=plotTime(index);updateCards();revision++;await renderReplay();}catch(error){byId('message').textContent='Dashboard initialization failed: '+error.message;}finally{for(const button of document.querySelectorAll('button'))button.disabled=!ready;}requestAnimationFrame(animate);}
+void initialize();
+</script></body></html>

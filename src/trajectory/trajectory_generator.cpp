@@ -136,7 +136,8 @@ MissionTrajectory::MissionTrajectory(Config config)
   : config_(config),
     progress_tracker_(config.acceptance_speed_m_s),
     leg_start_position_(config.reference.hold_position),
-    leg_start_yaw_(config.reference.hold_yaw_rad) {}
+    mission_yaw_rad_(config.reference.hold_yaw_rad),
+    yaw_state_{config.reference.hold_yaw_rad, 0.0} {}
 
 bool MissionTrajectory::setMission(const Mission &mission, std::string &error) {
   waypoints_.clear();
@@ -264,11 +265,18 @@ void MissionTrajectory::captureHoldFromVehicle() noexcept {
   }
   config_.reference.hold_position = vehicle_state_.position;
   config_.reference.hold_yaw_rad = vehicle_state_.yaw;
+  yaw_state_ = {vehicle_state_.yaw, 0.0};
+  yaw_updated_at_seconds_.reset();
 }
 
 bool MissionTrajectory::start(double now_seconds) noexcept {
   if (waypoints_.empty() || !std::isfinite(now_seconds) ||
-      !std::isfinite(config_.acceptance_speed_m_s) || config_.acceptance_speed_m_s < 0.0) {
+      !std::isfinite(config_.yaw_max_rate_rad_s) || config_.yaw_max_rate_rad_s <= 0.0 ||
+      !std::isfinite(config_.yaw_max_acceleration_rad_s2) ||
+      config_.yaw_max_acceleration_rad_s2 <= 0.0 || !std::isfinite(config_.yaw_response_time_s) ||
+      config_.yaw_response_time_s <= 0.0 || !std::isfinite(config_.yaw_min_speed_m_s) ||
+      config_.yaw_min_speed_m_s <= 0.0 || !std::isfinite(config_.acceptance_speed_m_s) ||
+      config_.acceptance_speed_m_s < 0.0) {
     return false;
   }
   completed_waypoint_.reset();
@@ -280,7 +288,7 @@ bool MissionTrajectory::start(double now_seconds) noexcept {
   active_waypoint_index_ = 0U;
   leg_start_position_ =
     vehicle_state_.valid ? vehicle_state_.position : config_.reference.hold_position;
-  leg_start_yaw_ = vehicle_state_.valid ? vehicle_state_.yaw : config_.reference.hold_yaw_rad;
+  mission_yaw_rad_ = vehicle_state_.valid ? vehicle_state_.yaw : config_.reference.hold_yaw_rad;
   bindMissionToMeasuredOrigin();
   for (auto &waypoint : waypoints_) {
     if (waypoint.return_to_mission_start_xy) {
@@ -293,7 +301,7 @@ bool MissionTrajectory::start(double now_seconds) noexcept {
   initial_state.position = leg_start_position_;
   initial_state.velocity =
     vehicle_state_.valid ? vehicle_state_.velocity : std::array<double, 3>{0.0, 0.0, 0.0};
-  initial_state.yaw = leg_start_yaw_;
+  initial_state.yaw = mission_yaw_rad_;
   std::vector<MissionProgressTracker::Target> tracker_targets;
   tracker_targets.reserve(waypoints_.size());
   for (std::size_t index = 0; index < waypoints_.size(); ++index) {
@@ -306,7 +314,7 @@ bool MissionTrajectory::start(double now_seconds) noexcept {
     target.hold_duration_s = waypoint.hold_duration_s;
     target.horizontal_speed_m_s = waypoint.horizontal_speed;
     target.vertical_speed_m_s = waypoint.vertical_speed;
-    target.heading_rad = waypoint.heading_rad;
+    target.heading_rad = mission_yaw_rad_;
     target.max_heading_rate_rad_s = waypoint.max_heading_rate_rad_s;
     target.maximum_acceleration_m_s2 = waypoint.maximum_acceleration_m_s2;
     target.maximum_jerk_m_s3 = waypoint.maximum_jerk_m_s3;
@@ -330,6 +338,9 @@ bool MissionTrajectory::start(double now_seconds) noexcept {
   active_waypoint_index_ = 0U;
   leg_started_ = true;
   active_ = true;
+  config_.reference.hold_yaw_rad = mission_yaw_rad_;
+  yaw_state_ = {mission_yaw_rad_, 0.0};
+  yaw_updated_at_seconds_ = now_seconds;
   return true;
 }
 
@@ -338,8 +349,8 @@ void MissionTrajectory::bindMissionToMeasuredOrigin() noexcept {
       mission_local_headings_.size() != waypoints_.size()) {
     return;
   }
-  const double cos_yaw = std::cos(leg_start_yaw_);
-  const double sin_yaw = std::sin(leg_start_yaw_);
+  const double cos_yaw = std::cos(mission_yaw_rad_);
+  const double sin_yaw = std::sin(mission_yaw_rad_);
   for (std::size_t index = 0; index < waypoints_.size(); ++index) {
     const auto &local_position = mission_local_positions_[index];
     auto &waypoint = waypoints_[index];
@@ -349,7 +360,7 @@ void MissionTrajectory::bindMissionToMeasuredOrigin() noexcept {
       leg_start_position_[1] + sin_yaw * local_position[0] + cos_yaw * local_position[1];
     waypoint.position[2] = local_position[2];
     if (std::isfinite(mission_local_headings_[index])) {
-      waypoint.heading_rad = normalizeAngle(mission_local_headings_[index] + leg_start_yaw_);
+      waypoint.heading_rad = normalizeAngle(mission_local_headings_[index] + mission_yaw_rad_);
     } else {
       waypoint.heading_rad = NAN;
     }
@@ -640,18 +651,14 @@ MissionTrajectory::Update MissionTrajectory::update(double now_seconds) {
         result.mission_completed = true;
       } else {
         const std::size_t successor_index = progress_tracker_.currentIndex();
-        const double dx = waypoints_[reached_index].position[0] - leg_start_position_[0];
-        const double dy = waypoints_[reached_index].position[1] - leg_start_position_[1];
-        const double completed_yaw = std::hypot(dx, dy) > 0.5 ? std::atan2(dy, dx) : leg_start_yaw_;
         active_waypoint_index_ = successor_index;
         active_curve_ = pending_curve_;
         pending_curve_.reset();
         capture_active_ = false;
         leg_start_position_ = handoff_state.position;
-        leg_start_yaw_ = completed_yaw;
         if (!active_curve_) {
           config_.reference.hold_position = handoff_state.position;
-          config_.reference.hold_yaw_rad = completed_yaw;
+          config_.reference.hold_yaw_rad = mission_yaw_rad_;
           active_ = false;
           leg_started_ = false;
         } else {
@@ -677,11 +684,49 @@ MissionTrajectory::Update MissionTrajectory::update(double now_seconds) {
 
   const std::size_t count =
     static_cast<std::size_t>(config_.horizon_seconds / config_.sample_period_seconds) + 1U;
+  const auto current = sample(now_seconds, 0.0);
+  if (yaw_updated_at_seconds_ && now_seconds > *yaw_updated_at_seconds_) {
+    const double dt =
+      std::min(now_seconds - *yaw_updated_at_seconds_, config_.sample_period_seconds);
+    advanceYaw(yaw_state_, current, dt);
+  }
+  if (!yaw_updated_at_seconds_ || now_seconds > *yaw_updated_at_seconds_) {
+    yaw_updated_at_seconds_ = now_seconds;
+  }
+  config_.reference.hold_yaw_rad = yaw_state_.angle;
+  auto preview_yaw = yaw_state_;
   result.samples.reserve(count);
   for (std::size_t index = 0; index < count; ++index) {
-    result.samples.push_back(sample(now_seconds, index * config_.sample_period_seconds));
+    auto point = sample(now_seconds, index * config_.sample_period_seconds);
+    if (index > 0U) {
+      advanceYaw(preview_yaw, point, config_.sample_period_seconds);
+    }
+    point.yaw = preview_yaw.angle;
+    point.yaw_rate = preview_yaw.rate;
+    result.samples.push_back(point);
   }
   return result;
+}
+// lay huong bay tu van toc ref, tinh toc do xoay yaw moi
+void MissionTrajectory::advanceYaw(YawState &yaw, const TrajectorySample &point, double dt)
+  const noexcept {
+  double desired_rate = 0.0;
+  if (std::hypot(point.velocity[0], point.velocity[1]) >= config_.yaw_min_speed_m_s) {
+    const double course = std::atan2(point.velocity[1], point.velocity[0]);
+    const double error = normalizeAngle(course - yaw.angle);
+    desired_rate = std::clamp(
+      error / std::max(config_.yaw_response_time_s, dt),
+      -config_.yaw_max_rate_rad_s,
+      config_.yaw_max_rate_rad_s
+    );
+  }
+  // Below the speed threshold, brake yaw to rest instead of chasing atan2 noise.
+  const double max_change = config_.yaw_max_acceleration_rad_s2 * dt;
+  const double next_rate =
+    yaw.rate +
+    std::clamp(desired_rate - yaw.rate, -max_change, max_change);  // thay doi yaw theo heading
+  yaw.angle = normalizeAngle(yaw.angle + 0.5 * (yaw.rate + next_rate) * dt);
+  yaw.rate = next_rate;
 }
 
 TrajectorySample MissionTrajectory::sample(double now_seconds, double horizon_offset_seconds)
@@ -711,7 +756,6 @@ TrajectorySample MissionTrajectory::sample(double now_seconds, double horizon_of
       point.position = continuation_sample.position;
       point.velocity = continuation_sample.velocity;
       point.acceleration = continuation_sample.acceleration;
-      point.yaw = std::isfinite(target.heading_rad) ? target.heading_rad : leg_start_yaw_;
       return point;
     }
 
@@ -720,7 +764,6 @@ TrajectorySample MissionTrajectory::sample(double now_seconds, double horizon_of
     // derivatives rather than publishing a stationary point with stale
     // fly-through velocity or acceleration.
     point.position = target.position;
-    point.yaw = std::isfinite(target.heading_rad) ? target.heading_rad : leg_start_yaw_;
     return point;
   }
 
@@ -728,13 +771,6 @@ TrajectorySample MissionTrajectory::sample(double now_seconds, double horizon_of
   point.position = curve_sample.position;
   point.velocity = curve_sample.velocity;
   point.acceleration = curve_sample.acceleration;
-  if (std::isfinite(target.heading_rad)) {
-    point.yaw = target.heading_rad;
-    // } else if (std::hypot(point.velocity[0], point.velocity[1]) > 1.0e-3) {
-    //   point.yaw = std::atan2(point.velocity[1], point.velocity[0]);
-  } else {
-    point.yaw = leg_start_yaw_;
-  }
   return point;
 }
 

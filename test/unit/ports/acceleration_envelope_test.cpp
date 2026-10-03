@@ -188,4 +188,56 @@ TEST(AccelerationInputEnvelope, RecoveryCommandAnchorsTheNextRateConstraint) {
   EXPECT_LE(std::abs(result.first_control.z() - recovery_command.z()), 4.0 * 0.20 + 1.0e-3);
 }
 
+TEST(VelocityEnvelope, AllowsEighteenMetersPerSecondAlongX) {
+  const Configuration config = configuration();
+  Solver solver(config);
+  ASSERT_TRUE(solver.configured());
+
+  State initial = State::Zero();
+  initial(3) = config.max_speed_xy;
+  Reference reference{};
+  for (std::size_t step = 0; step < reference.size(); ++step) {
+    State &state = reference[step];
+    state = State::Zero();
+    state(0) = config.max_speed_xy * (config.dt_first + step * config.dt_later);
+    state(3) = config.max_speed_xy;
+  }
+
+  const Limits limits{18.0, 3.0, 6.0, 5.0, 6.0, 3.0};
+  const auto result =
+    solver.solve(initial, reference, Input::Zero(), limits, Clock::now() + std::chrono::seconds(1));
+
+  ASSERT_TRUE(result.valid) << "status=" << static_cast<int>(result.status)
+                            << " violation=" << result.max_constraint_violation;
+  for (const State &state : result.prediction) {
+    EXPECT_NEAR(state(3), 18.0, 1.0e-2);
+    EXPECT_LE(state.segment<2>(3).norm(), 18.0 + 1.0e-2);
+  }
+}
+
+TEST(VelocityEnvelope, BoundsDiagonalPredictedSpeed) {
+  Solver solver(configuration());
+  ASSERT_TRUE(solver.configured());
+
+  Reference reference{};
+  for (State &state : reference) {
+    state = State::Zero();
+    state(0) = 100.0;
+    state(1) = 100.0;
+    state(3) = 18.0;
+    state(4) = 18.0;
+  }
+
+  const Limits limits{18.0, 3.0, 6.0, 5.0, 6.0, 3.0};
+  const auto result = solver.solve(
+    State::Zero(), reference, Input::Zero(), limits, Clock::now() + std::chrono::seconds(1)
+  );
+
+  ASSERT_TRUE(result.valid) << "status=" << static_cast<int>(result.status)
+                            << " violation=" << result.max_constraint_violation;
+  for (const State &state : result.prediction) {
+    EXPECT_LE(state.segment<2>(3).norm(), 18.0 + 1.0e-2);
+  }
+}
+
 }  // namespace

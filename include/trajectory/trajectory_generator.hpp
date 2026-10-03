@@ -46,6 +46,10 @@ public:
     double planner_max_acceleration_z_m_s2 = 5.0;
     double planner_max_jerk_xy_m_s3 = 8.0;
     double planner_max_jerk_z_m_s3 = 4.0;
+    double yaw_max_rate_rad_s = 0.6;
+    double yaw_max_acceleration_rad_s2 = 1.2;
+    double yaw_response_time_s = 0.5;
+    double yaw_min_speed_m_s = 0.3;
   };
 
   struct VehicleState {
@@ -100,6 +104,11 @@ public:
 
 private:
   using KinematicState = TrajectoryCurve::State;
+  struct YawState {
+    double angle = 0.0;
+    double rate = 0.0;
+  };
+  void advanceYaw(YawState &yaw, const TrajectorySample &point, double dt) const noexcept;
 
   bool isFlyThroughWaypoint(std::size_t index) const noexcept;
   TrajectoryCurve::Limits curveLimits(std::size_t index) const noexcept;
@@ -125,7 +134,10 @@ private:
   std::optional<TrajectoryCurve> capture_curve_;
   std::optional<TrajectoryCurve> pending_curve_;
   std::array<double, 3> leg_start_position_{0.0, 0.0, 1.0};
-  double leg_start_yaw_ = 0.0;
+  // Measured ENU yaw used to bind local mission coordinates at start.
+  double mission_yaw_rad_ = 0.0;
+  YawState yaw_state_;
+  std::optional<double> yaw_updated_at_seconds_;
   double leg_started_at_seconds_ = 0.0;
   std::size_t active_waypoint_index_ = 0;
   std::optional<std::size_t> pending_transition_from_index_;

@@ -34,6 +34,7 @@ struct MeasuredState {
   Vector3 position{};
   Vector3 velocity{};
   Vector3 acceleration{};
+  Vector3 disturbance_enu_m_s2{};
 };
 
 using Config = uav_mpc::MpcParameters;
@@ -191,7 +192,7 @@ private:
       coupled_initial_,
       coupled_reference_,
       coupled_mpc::Input(last_input_[0], last_input_[1], last_input_[2]),
-      coupledLimits(limits),
+      coupledLimits(limits, measured.disturbance_enu_m_s2),
       coupled_deadline
     );
     output.coupled_solve_time_seconds =
@@ -245,14 +246,17 @@ private:
     };
   }
 
-  static coupled_mpc::Limits coupledLimits(const SolveLimits &limits) noexcept {
+  static coupled_mpc::Limits coupledLimits(
+    const SolveLimits &limits, const Vector3 &disturbance_enu_m_s2
+  ) noexcept {
     return {
       limits.max_speed_xy,
       limits.max_speed_z,
       limits.max_acceleration_xy,
       limits.max_acceleration_z,
       limits.max_control_rate_xy,
-      limits.max_control_rate_z
+      limits.max_control_rate_z,
+      coupled_mpc::Input(disturbance_enu_m_s2[0], disturbance_enu_m_s2[1], disturbance_enu_m_s2[2])
     };
   }
 

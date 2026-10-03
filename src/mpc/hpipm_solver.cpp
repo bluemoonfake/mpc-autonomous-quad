@@ -137,12 +137,26 @@ public:
     const Limits &requested_limits
   ) noexcept {
     if (!valid_ || !initial.allFinite() || !last_control.allFinite() ||
+        !requested_limits.disturbance_enu_m_s2.allFinite() ||
+        requested_limits.disturbance_enu_m_s2.z() != 0.0 ||
         !std::all_of(reference.begin(), reference.end(), [](const State &state) {
           return state.allFinite();
         })) {
       return false;
     }
     const Limits limits = effectiveLimits(requested_limits);
+    const Input disturbance = limits.disturbance_enu_m_s2;
+    const double maximum_force_xy = config_.max_acceleration_xy + disturbance.head<2>().norm();
+    if (maximum_force_xy >= config_.max_collective_specific_force_m_s2) {
+      return false;
+    }
+    const double maximum_force_z = std::sqrt(
+      config_.max_collective_specific_force_m_s2 * config_.max_collective_specific_force_m_s2 -
+      maximum_force_xy * maximum_force_xy
+    );
+    if (maximum_force_z < config_.min_collective_specific_force_m_s2) {
+      return false;
+    }
     const PhysicalState measured = initial;
     AugmentedState initial_augmented = AugmentedState::Zero();
     initial_augmented.head<9>() = measured;
@@ -170,10 +184,6 @@ public:
       const double control_z_limit = std::min(config_.max_control_z, limits.max_jerk_z);
       const double acceleration_xy_limit = limits.max_acceleration_xy * polygon_scale;
       const double tilt_scale = std::tan(config_.max_tilt_rad) * polygon_scale;
-      const double maximum_force_z = std::sqrt(
-        config_.max_collective_specific_force_m_s2 * config_.max_collective_specific_force_m_s2 -
-        config_.max_acceleration_xy * config_.max_acceleration_xy
-      );
       const double previous_xy_support = xyPolygonSupport(last_control);
       const double previous_z_magnitude = std::abs(last_control.z());
       cumulative_rate_xy += config_.max_control_rate_xy * dt * polygon_scale;
@@ -215,8 +225,14 @@ public:
 
       for (std::size_t side = 0; side < kPolygonSides; ++side) {
         setBounds(rowIndex(step, kRowVelXyBase + side), -kInfinity, velocity_xy_limit);
+        const double angle =
+          2.0 * M_PI * static_cast<double>(side) / static_cast<double>(kPolygonSides);
+        const double disturbance_projection =
+          std::cos(angle) * disturbance.x() + std::sin(angle) * disturbance.y();
         setBounds(
-          rowIndex(step, kRowTiltBase + side), -kInfinity, tilt_scale * config_.gravity_m_s2
+          rowIndex(step, kRowTiltBase + side),
+          -kInfinity,
+          tilt_scale * config_.gravity_m_s2 + disturbance_projection
         );
         setBounds(rowIndex(step, kRowAccelXyBase + side), -kInfinity, acceleration_xy_limit);
       }
@@ -257,7 +273,8 @@ public:
       boundedLimit(requested.max_acceleration_xy, config_.max_acceleration_xy),
       boundedLimit(requested.max_acceleration_z, config_.max_acceleration_z),
       boundedLimit(requested.max_jerk_xy, config_.max_control_xy),
-      boundedLimit(requested.max_jerk_z, config_.max_control_z)
+      boundedLimit(requested.max_jerk_z, config_.max_control_z),
+      requested.disturbance_enu_m_s2
     };
   }
 
@@ -412,14 +429,22 @@ private:
           2.0 * M_PI * static_cast<double>(side) / static_cast<double>(kPolygonSides);
         const double nx = std::cos(angle);
         const double ny = std::sin(angle);
+        // Put a velocity-polygon vertex on X; keep acceleration and tilt normals unchanged.
+        const double velocity_angle = angle + M_PI / static_cast<double>(kPolygonSides);
+        const double velocity_nx = std::cos(velocity_angle);
+        const double velocity_ny = std::sin(velocity_angle);
         for (std::size_t column = 0; column < kAugmentedStateDimension; ++column) {
           setC(
-            rowIndex(stage, kRowVelXyBase + side), column, nx * a(3, column) + ny * a(4, column)
+            rowIndex(stage, kRowVelXyBase + side),
+            column,
+            velocity_nx * a(3, column) + velocity_ny * a(4, column)
           );
         }
         for (std::size_t column = 0; column < kInputDimension; ++column) {
           setD(
-            rowIndex(stage, kRowVelXyBase + side), column, nx * b(3, column) + ny * b(4, column)
+            rowIndex(stage, kRowVelXyBase + side),
+            column,
+            velocity_nx * b(3, column) + velocity_ny * b(4, column)
           );
         }
         for (std::size_t column = 0; column < kAugmentedStateDimension; ++column) {
@@ -583,7 +608,8 @@ public:
       output.max_predicted_acceleration_xy =
         std::max(output.max_predicted_acceleration_xy, predictions[stage].segment<2>(6).norm());
       const Eigen::Vector3d acceleration = predictions[stage].segment<3>(6);
-      const Eigen::Vector3d force = acceleration + Eigen::Vector3d(0.0, 0.0, config_.gravity_m_s2);
+      const Eigen::Vector3d force = acceleration - limits.disturbance_enu_m_s2 +
+                                    Eigen::Vector3d(0.0, 0.0, config_.gravity_m_s2);
       if (!force.allFinite() || force.z() <= 0.0) {
         output.status = Status::non_finite_output;
         warm_start_valid_ = false;
@@ -769,6 +795,22 @@ Result Solver::solve(
   Clock::time_point deadline
 ) noexcept {
   return impl_ ? impl_->solve(initial_state, reference, last_control, limits, deadline) : Result{};
+}
+
+bool buildBenchmarkQp(
+  const Configuration &configuration,
+  const State &initial_state,
+  const Reference &reference,
+  const Input &last_control,
+  const Limits &limits,
+  std::vector<QpStageData> &stages
+) {
+  Problem problem(configuration);
+  if (!problem.valid() || !problem.update(initial_state, reference, last_control, limits)) {
+    return false;
+  }
+  stages = problem.stages();
+  return true;
 }
 
 }  // namespace mpc_controller::coupled_mpc

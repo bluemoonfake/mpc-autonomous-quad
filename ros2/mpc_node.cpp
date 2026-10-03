@@ -7,20 +7,24 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/header.hpp>
 
 #include "adapters/geometry_mapper.hpp"
 #include "adapters/mpc_message_mapper.hpp"
+#include "estimation/gazebo_rotor_disturbance.hpp"
 #include "estimation/state_admission.hpp"
 #include "mpc_controller/msg/force_attitude_setpoint.hpp"
 #include "mpc_controller/msg/mpc_translational_output.hpp"
 #include "mpc_controller/msg/reference_trajectory.hpp"
 #include "mpc_controller/msg/vehicle_state.hpp"
 #include "safety/control_runtime.hpp"
+#include "safety/input_timing.hpp"
 
 class MpcControllerNode final : public rclcpp::Node {
 public:
@@ -30,6 +34,7 @@ public:
     declareAndGet("update_rate_hz", update_rate_hz_);
     declareAndGet("reference_timeout_seconds", reference_timeout_seconds_);
     declareAndGet("state_timeout_seconds", state_timeout_seconds_);
+    declareAndGet("ros_time_jump_tolerance_seconds", ros_time_jump_tolerance_seconds_);
     declareAndGet("strict_validation", strict_validation_);
     declareAndGet("output_frame_id", output_frame_id_);
     declareAndGet("dt_first", config_.dt_first);
@@ -58,6 +63,16 @@ public:
     declareAndGet("recovery_max_acceleration_xy", recovery_max_acceleration_xy_);
     declareAndGet("recovery_max_acceleration_z", recovery_max_acceleration_z_);
     declareAndGet("max_tilt", mapping_config_.max_tilt_rad);
+    declareAndGet("enable_gazebo_rotor_feedback", enable_gazebo_rotor_feedback_);
+    declareAndGet("rotor_joint_state_timeout_seconds", rotor_joint_state_timeout_seconds_);
+    declareAndGet("rotor_state_skew_seconds", rotor_state_skew_seconds_);
+    declareAndGet("disturbance_filter_tau_seconds", disturbance_filter_tau_seconds_);
+    declareAndGet("max_disturbance_xy_m_s2", max_disturbance_xy_m_s2_);
+    declareAndGet("max_disturbance_attitude_rate_rad_s", max_disturbance_attitude_rate_rad_s_);
+    declareAndGet("vehicle_mass_kg", rotor_model_.vehicle_mass_kg);
+    declareAndGet("rotor_thrust_coefficient", rotor_model_.rotor_thrust_coefficient);
+    declareAndGet("rotor_velocity_slowdown", rotor_model_.rotor_velocity_slowdown);
+    declareAndGet("rotor_max_speed_rad_s", rotor_model_.rotor_max_speed_rad_s);
 
     config_.gravity_m_s2 = mapping_config_.gravity_m_s2;
     config_.max_tilt_rad = mapping_config_.max_tilt_rad;
@@ -75,12 +90,16 @@ public:
       vector_parameters_valid && update_rate_valid && std::isfinite(reference_timeout_seconds_) &&
       reference_timeout_seconds_ > 0.0 && std::isfinite(state_timeout_seconds_) &&
       state_timeout_seconds_ > 0.0 && !output_frame_id_.empty() &&
+      std::isfinite(ros_time_jump_tolerance_seconds_) && ros_time_jump_tolerance_seconds_ > 0.0 &&
       mpc_controller::translational::validConfig(config_) &&
       config_.solver_deadline_seconds < 1.0 / update_rate_hz_ && accel_gate_.valid() &&
       std::isfinite(recovery_velocity_gain_) && recovery_velocity_gain_ > 0.0 &&
       std::isfinite(recovery_position_gain_z_) && recovery_position_gain_z_ >= 0.0 &&
       std::isfinite(recovery_max_acceleration_xy_) && recovery_max_acceleration_xy_ > 0.0 &&
       std::isfinite(recovery_max_acceleration_z_) && recovery_max_acceleration_z_ > 0.0;
+    config_valid_ = config_valid_ && rotor_joint_state_timeout_seconds_ > 0.0 &&
+                    rotor_state_skew_seconds_ > 0.0 && disturbance_filter_tau_seconds_ > 0.0 &&
+                    max_disturbance_xy_m_s2_ > 0.0 && max_disturbance_attitude_rate_rad_s_ > 0.0;
 
     mapping_config_valid_ = mpc_controller::force_attitude::validParameters(mapping_config_);
 
@@ -94,6 +113,15 @@ public:
     state_subscription_ = create_subscription<State>(
       "vehicle_state", 10, [this](State::SharedPtr message) { stateCallback(std::move(message)); }
     );
+    if (enable_gazebo_rotor_feedback_) {
+      rotor_subscription_ = create_subscription<sensor_msgs::msg::JointState>(
+        "gazebo_rotor_joint_state",
+        10,
+        [this](sensor_msgs::msg::JointState::SharedPtr message) {
+          rotorCallback(std::move(message));
+        }
+      );
+    }
     output_publisher_ = create_publisher<Output>("mpc_translational_output", 10);
     setpoint_publisher_ = create_publisher<Setpoint>("force_attitude_setpoint", 10);
 
@@ -140,6 +168,39 @@ private:
   using Horizon = mpc_controller::translational::ReferenceHorizon;
   using Sampler = mpc_controller::translational::ReferenceSampler;
   using FailureReason = mpc_controller::translational::FailureReason;
+  using SteadyClock = mpc_controller::input_timing::SteadyClock;
+
+  // Called with mutex_ held, before timestamp admission or trajectory sampling.
+  void checkRosTime(const rclcpp::Time &ros_now, SteadyClock::time_point steady_now) {
+    const mpc_controller::input_timing::ClockSample sample{ros_now.nanoseconds(), steady_now};
+    const bool discontinuity =
+      last_clock_sample_ && mpc_controller::input_timing::rosTimeDiscontinuous(
+                              *last_clock_sample_, sample, ros_time_jump_tolerance_seconds_
+                            );
+    last_clock_sample_ = sample;
+    if (!discontinuity) {
+      return;
+    }
+    state_.reset();
+    reference_.reset();
+    reference_history_.reset();
+    state_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    reference_stamp_ = rclcpp::Time(0, 0, RCL_ROS_TIME);
+    state_received_at_ = {};
+    rotor_received_at_ = {};
+    last_disturbance_state_received_at_ = {};
+    filtered_disturbance_xy_.setZero();
+    reference_received_at_ = {};
+    reference_trajectory_id_ = 0;
+    stale_input_active_ = false;
+    if (controller_) {
+      controller_->reset();
+    }
+    RCLCPP_WARN(
+      get_logger(),
+      "ROS time discontinuity: inputs and warm start reset; waiting for new state/reference"
+    );
+  }
 
   bool getArrayParameter(const std::string &name, std::array<double, 3> &output) {
     const auto values = get_parameter(name).as_double_array();
@@ -169,6 +230,9 @@ private:
       return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto ros_now = get_clock()->now();
+    const auto received_at = SteadyClock::now();
+    checkRosTime(ros_now, received_at);
     const rclcpp::Time stamp(message->header.stamp);
     if (reference_stamp_.nanoseconds() != 0 && stamp < reference_stamp_) {
       RCLCPP_WARN_THROTTLE(
@@ -176,10 +240,13 @@ private:
       );
       return;
     }
+    if (reference_) {
+      reference_history_.push(std::move(*reference_));
+    }
     reference_ = std::move(converted);
     reference_stamp_ = stamp;
     reference_trajectory_id_ = message->trajectory_id;
-    reference_received_at_ = get_clock()->now();
+    reference_received_at_ = received_at;
   }
 
   void stateCallback(State::SharedPtr message) {
@@ -191,6 +258,9 @@ private:
       return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto ros_now = get_clock()->now();
+    const auto received_at = SteadyClock::now();
+    checkRosTime(ros_now, received_at);
     if (state_stamp_.nanoseconds() != 0 && stamp < state_stamp_) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 2000, "MPC measured state rejected: timestamp moved backwards"
@@ -199,7 +269,99 @@ private:
     }
     state_ = std::move(*message);
     state_stamp_ = stamp;
-    state_received_at_ = get_clock()->now();
+    state_received_at_ = received_at;
+  }
+
+  void rotorCallback(sensor_msgs::msg::JointState::SharedPtr message) {
+    if (!message || message->name.size() != message->velocity.size() ||
+        (message->header.stamp.sec == 0 && message->header.stamp.nanosec == 0)) {
+      return;
+    }
+    constexpr std::array<const char *, 4> rotor_names{
+      "rotor_0_joint", "rotor_1_joint", "rotor_2_joint", "rotor_3_joint"
+    };
+    std::array<double, 4> joint_speed{};
+    std::array<bool, 4> found{};
+    for (std::size_t index = 0; index < message->name.size(); ++index) {
+      for (std::size_t rotor = 0; rotor < rotor_names.size(); ++rotor) {
+        const auto &name = message->name[index];
+        const std::string_view suffix(rotor_names[rotor]);
+        if (name.size() >= suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+          joint_speed[rotor] = message->velocity[index];
+          found[rotor] = true;
+        }
+      }
+    }
+    if (!std::all_of(found.begin(), found.end(), [](bool value) { return value; }) ||
+        !mpc_controller::estimation::collectiveSpecificForce(rotor_model_, joint_speed)) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const rclcpp::Time stamp(message->header.stamp);
+    if (rotor_stamp_.nanoseconds() != 0 && stamp <= rotor_stamp_) {
+      if (stamp < rotor_stamp_) {
+        filtered_disturbance_xy_.setZero();
+        last_disturbance_state_received_at_ = {};
+      }
+      return;
+    }
+    rotor_joint_speed_rad_s_ = joint_speed;
+    rotor_stamp_ = stamp;
+    rotor_received_at_ = SteadyClock::now();
+  }
+
+  Eigen::Vector2d filteredDisturbance(SteadyClock::time_point now) {
+    const double rotor_age = mpc_controller::input_timing::ageSeconds(now, rotor_received_at_);
+    const double sample_skew =
+      std::abs(std::chrono::duration<double>(state_received_at_ - rotor_received_at_).count());
+    if (!enable_gazebo_rotor_feedback_ || !std::isfinite(rotor_age) ||
+        rotor_age > rotor_joint_state_timeout_seconds_ || sample_skew > rotor_state_skew_seconds_) {
+      filtered_disturbance_xy_.setZero();
+      last_disturbance_state_received_at_ = {};
+      return Eigen::Vector2d::Zero();
+    }
+    if (state_received_at_ == last_disturbance_state_received_at_) {
+      return filtered_disturbance_xy_;
+    }
+    const auto collective =
+      mpc_controller::estimation::collectiveSpecificForce(rotor_model_, rotor_joint_speed_rad_s_);
+    const Eigen::Quaterniond attitude(
+      state_->attitude[0], state_->attitude[1], state_->attitude[2], state_->attitude[3]
+    );
+    const auto raw =
+      collective
+        ? mpc_controller::estimation::horizontalDisturbance(
+            *collective, attitude, Eigen::Vector2d(state_->acceleration[0], state_->acceleration[1])
+          )
+        : std::nullopt;
+    const double dt =
+      last_disturbance_state_received_at_ == SteadyClock::time_point{}
+        ? 0.0
+        : std::chrono::duration<double>(state_received_at_ - last_disturbance_state_received_at_)
+            .count();
+    const bool attitude_moving =
+      dt > 0.0 && attitude.angularDistance(last_disturbance_attitude_) / dt >
+                    max_disturbance_attitude_rate_rad_s_;
+    last_disturbance_state_received_at_ = state_received_at_;
+    last_disturbance_attitude_ = attitude;
+    if (!raw || raw->norm() > max_disturbance_xy_m_s2_ || attitude_moving) {
+      return filtered_disturbance_xy_;
+    }
+    const double alpha = dt > 0.0 && dt < state_timeout_seconds_
+                           ? 1.0 - std::exp(-dt / disturbance_filter_tau_seconds_)
+                           : 1.0;
+    filtered_disturbance_xy_ += alpha * (*raw - filtered_disturbance_xy_);
+    RCLCPP_INFO_THROTTLE(
+      get_logger(),
+      *get_clock(),
+      2000,
+      "Gazebo rotor thrust: collective=%.2f m/s^2 disturbance_xy=[%.2f %.2f] m/s^2",
+      *collective,
+      filtered_disturbance_xy_.x(),
+      filtered_disturbance_xy_.y()
+    );
+    return filtered_disturbance_xy_;
   }
 
   void update() {
@@ -216,15 +378,19 @@ private:
         : 0.0;
     last_callback_start_ = callback_start;
     callback_timing_initialized_ = true;
+    const auto now = get_clock()->now();
+    const auto steady_now = SteadyClock::now();
+    checkRosTime(now, steady_now);
     if (!config_valid_ || !controller_ || !state_) {
       return;
     }
     if (!reference_) {
       return;
     }
-    const auto now = get_clock()->now();
-    const double reference_age = (now - reference_received_at_).seconds();
-    const double state_age = (now - state_received_at_).seconds();
+    const double reference_age =
+      mpc_controller::input_timing::ageSeconds(steady_now, reference_received_at_);
+    const double state_age =
+      mpc_controller::input_timing::ageSeconds(steady_now, state_received_at_);
     const bool stale_input = !std::isfinite(reference_age) || reference_age < 0.0 ||
                              reference_age > reference_timeout_seconds_ ||
                              !std::isfinite(state_age) || state_age < 0.0 ||
@@ -295,6 +461,8 @@ private:
         return;
       }
     }
+    const Eigen::Vector2d disturbance_xy = filteredDisturbance(steady_now);
+    measured.disturbance_enu_m_s2 = {disturbance_xy.x(), disturbance_xy.y(), 0.0};
     const double elapsed = now.seconds() - reference_->get().header_time_seconds;
     Horizon horizon;
     if (!Sampler::buildHorizon(*reference_, elapsed, config_.dt_first, config_.dt_later, horizon)) {
@@ -313,8 +481,36 @@ private:
     output_header.stamp = now;
     output_header.frame_id = output_frame_id_;
     Output output = mpc_controller::ros_adapter::toMpcOutputMessage(
-      {output_header, reference_trajectory_id_, ++sequence_, measured, command_reference, runtime}
+      {output_header,
+       reference_trajectory_id_,
+       ++sequence_,
+       measured,
+       horizon.current,
+       command_reference,
+       state_->position_timestamp_sample_us,
+       static_cast<std::uint64_t>(rclcpp::Time(state_->header.stamp).nanoseconds()),
+       runtime}
     );
+    constexpr std::uint64_t kSynchronizedEpochThresholdUs = 1000000000000ULL;
+    const std::uint64_t position_sample_us = state_->position_timestamp_sample_us;
+    if (position_sample_us >= kSynchronizedEpochThresholdUs) {
+      const double sample_seconds = static_cast<double>(position_sample_us) * 1.0e-6;
+      const double sample_age = now.seconds() - sample_seconds;
+      ReferencePoint sample_reference;
+      if (std::isfinite(sample_age) && sample_age >= 0.0 && sample_age <= state_timeout_seconds_ &&
+          (mpc_controller::reference::ReferenceHistory::sampleCovered(
+             *reference_, sample_seconds, sample_reference
+           ) ||
+           reference_history_.sample(sample_seconds, sample_reference))) {
+        output.tracking_reference_valid = true;
+        output.tracking_reference_timestamp_seconds = sample_seconds;
+        output.tracking_reference_origin_timestamp_seconds =
+          sample_seconds - sample_reference.time_from_start;
+        output.tracking_reference_position = sample_reference.position;
+        output.tracking_reference_velocity = sample_reference.velocity;
+        output.tracking_reference_acceleration = sample_reference.acceleration;
+      }
+    }
     ++solve_count_;
     solve_time_total_seconds_ += result.solve_time_seconds;
     solve_time_max_seconds_ = std::max(solve_time_max_seconds_, result.solve_time_seconds);
@@ -406,13 +602,16 @@ private:
     double yaw_rate,
     bool recovery
   ) {
-    // Convert desired ENU acceleration and yaw into desired SO(3) attitude
-    // plus mass-normalized collective force for the 250 Hz adapter.
+    // Compensate vertical thrust with measured tilt, then map XY demand and
+    // yaw into Euler attitude for the PX4 adapter.
     if (!mapping_config_valid_ || !state_)
       return;
     mpc_controller::force_attitude::Input mapping_input;
     mapping_input.desired_acceleration_m_s2 =
       Eigen::Vector3d(acceleration[0], acceleration[1], acceleration[2]);
+    mapping_input.measured_body_to_world = Eigen::Quaterniond(
+      state_->attitude[0], state_->attitude[1], state_->attitude[2], state_->attitude[3]
+    );
     mapping_input.desired_yaw_rad = std::isfinite(yaw) ? yaw : state_->yaw;
     mapping_input.valid = strict_validation_ ? state_->attitude_valid : true;
     const auto mapping = mpc_controller::force_attitude::compute(mapping_config_, mapping_input);
@@ -423,6 +622,21 @@ private:
         2000,
         "Force/attitude output rejected: %s",
         mpc_controller::force_attitude::failureReasonName(mapping.failure_reason)
+      );
+      return;
+    }
+    if (mapping.desired_collective_specific_force_m_s2 <
+          config_.min_collective_specific_force_m_s2 ||
+        mapping.desired_collective_specific_force_m_s2 >
+          config_.max_collective_specific_force_m_s2) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(),
+        *get_clock(),
+        2000,
+        "Force/attitude output rejected: collective=%.2f outside [%.2f, %.2f] m/s^2",
+        mapping.desired_collective_specific_force_m_s2,
+        config_.min_collective_specific_force_m_s2,
+        config_.max_collective_specific_force_m_s2
       );
       return;
     }
@@ -497,24 +711,40 @@ private:
   bool mapping_config_valid_ = true;
   bool stale_input_active_ = false;
   bool strict_validation_ = true;
+  bool enable_gazebo_rotor_feedback_ = false;
   double update_rate_hz_ = 100.0;
   double reference_timeout_seconds_ = 1.5;
   double state_timeout_seconds_ = 0.25;
+  double ros_time_jump_tolerance_seconds_ = 0.1;
   double recovery_velocity_gain_ = 1.0;
   double recovery_position_gain_z_ = 0.5;
   double recovery_max_acceleration_xy_ = 2.5;
   double recovery_max_acceleration_z_ = 1.5;
+  double rotor_joint_state_timeout_seconds_ = 0.10;
+  double rotor_state_skew_seconds_ = 0.05;
+  double disturbance_filter_tau_seconds_ = 0.5;
+  double max_disturbance_xy_m_s2_ = 3.0;
+  double max_disturbance_attitude_rate_rad_s_ = 0.5;
   std::string output_frame_id_ = "map";
   mpc_controller::translational::Config config_{};
   mpc_controller::state_admission::AccelerationGate accel_gate_{};
   mpc_controller::force_attitude::Parameters mapping_config_{};
+  mpc_controller::estimation::GazeboRotorModel rotor_model_{};
+  std::array<double, 4> rotor_joint_speed_rad_s_{};
+  Eigen::Vector2d filtered_disturbance_xy_ = Eigen::Vector2d::Zero();
+  Eigen::Quaterniond last_disturbance_attitude_ = Eigen::Quaterniond::Identity();
   std::optional<mpc_controller::application::ControlRuntime> controller_;
   std::optional<ValidatedReference> reference_;
+  mpc_controller::reference::ReferenceHistory reference_history_;
   std::optional<State> state_;
   rclcpp::Time reference_stamp_{0, 0, RCL_ROS_TIME};
   rclcpp::Time state_stamp_{0, 0, RCL_ROS_TIME};
-  rclcpp::Time reference_received_at_{0, 0, RCL_ROS_TIME};
-  rclcpp::Time state_received_at_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time rotor_stamp_{0, 0, RCL_ROS_TIME};
+  SteadyClock::time_point reference_received_at_{};
+  SteadyClock::time_point state_received_at_{};
+  SteadyClock::time_point rotor_received_at_{};
+  SteadyClock::time_point last_disturbance_state_received_at_{};
+  std::optional<mpc_controller::input_timing::ClockSample> last_clock_sample_;
   uint64_t reference_trajectory_id_ = 0;
   uint64_t sequence_ = 0;
   uint64_t solve_count_ = 0;
@@ -524,6 +754,7 @@ private:
   bool callback_timing_initialized_ = false;
   rclcpp::Subscription<Reference>::SharedPtr reference_subscription_;
   rclcpp::Subscription<State>::SharedPtr state_subscription_;
+  rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr rotor_subscription_;
   rclcpp::Publisher<Output>::SharedPtr output_publisher_;
   rclcpp::Publisher<Setpoint>::SharedPtr setpoint_publisher_;
   rclcpp::TimerBase::SharedPtr timer_;
